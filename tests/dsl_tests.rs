@@ -262,13 +262,16 @@ fn test_foreign_variable_resolution() {
         ("way:g", "bad access to global variable: way:g"),
     ] {
         let err = profile(expr).expect_err(expr);
-        assert!(err.contains(msg), "{expr}: {err}");
+        assert!(err.to_string().contains(msg), "{expr}: {err}");
     }
 
     let src = "---context:global\n---context:way\nassign costfactor = way:x\n---context:node\nassign initialcost = 0\n";
     let err = Profile::parse("foreign_in_way", src, &lookups)
         .expect_err("way context has no foreign context");
-    assert!(err.contains("unknown foreign context: way"), "{err}");
+    assert!(
+        err.to_string().contains("unknown foreign context: way"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -323,5 +326,126 @@ assign initialcost = 0
         "---context: global\n---context: way\nassign costfactor = {deep_nots}true\n---context: node\nassign initialcost = 0\n"
     );
     let err = Profile::parse("deep_test", &deep_src, &lookups).unwrap_err();
-    assert!(err.contains("maximum depth"), "unexpected err: {err}");
+    assert!(
+        err.to_string().contains("maximum depth"),
+        "unexpected err: {err}"
+    );
+}
+
+#[test]
+fn test_bytecode_matches_ast_across_all_profiles() {
+    let lookups = LookupData::load_from_file(repo_path("profiles/lookups.dat"))
+        .expect("Failed to parse lookups.dat");
+
+    let mut way_samples: Vec<Vec<i32>> = Vec::new();
+    let hw_idx = lookups.way.get_name_idx("highway").unwrap();
+    let surf_idx = lookups.way.get_name_idx("surface");
+    let oneway_idx = lookups.way.get_name_idx("oneway");
+    let bicycle_idx = lookups.way.get_name_idx("bicycle");
+    let maxspeed_idx = lookups.way.get_name_idx("maxspeed");
+
+    for hw in [
+        "motorway",
+        "primary",
+        "secondary",
+        "residential",
+        "cycleway",
+        "track",
+        "footway",
+        "path",
+        "unclassified",
+    ] {
+        let Some(hw_val) = lookups.way.get_value_idx(hw_idx, hw) else {
+            continue;
+        };
+        for rev in [0i32, 2] {
+            let mut ld = vec![0i32; lookups.way.names.len()];
+            ld[0] = rev;
+            ld[hw_idx] = hw_val;
+            way_samples.push(ld.clone());
+
+            if let Some(si) = surf_idx {
+                if let Some(sv) = lookups.way.get_value_idx(si, "gravel") {
+                    let mut ld2 = ld.clone();
+                    ld2[si] = sv;
+                    if let Some(oi) = oneway_idx {
+                        if let Some(ov) = lookups.way.get_value_idx(oi, "yes") {
+                            ld2[oi] = ov;
+                        }
+                    }
+                    if let Some(bi) = bicycle_idx {
+                        if let Some(bv) = lookups.way.get_value_idx(bi, "designated") {
+                            ld2[bi] = bv;
+                        }
+                    }
+                    if let Some(mi) = maxspeed_idx {
+                        if let Some(mv) = lookups.way.get_value_idx(mi, "50") {
+                            ld2[mi] = mv;
+                        }
+                    }
+                    way_samples.push(ld2);
+                }
+            }
+        }
+    }
+
+    let mut node_samples: Vec<Vec<i32>> = vec![vec![0i32; lookups.node.names.len()]];
+    if let Some(nhw) = lookups.node.get_name_idx("highway") {
+        for v in ["traffic_signals", "crossing", "stop"] {
+            if let Some(vi) = lookups.node.get_value_idx(nhw, v) {
+                let mut nld = vec![0i32; lookups.node.names.len()];
+                nld[nhw] = vi;
+                node_samples.push(nld);
+            }
+        }
+    }
+    if let Some(bar) = lookups.node.get_name_idx("barrier") {
+        for v in ["gate", "bollard", "cycle_barrier"] {
+            if let Some(vi) = lookups.node.get_value_idx(bar, v) {
+                let mut nld = vec![0i32; lookups.node.names.len()];
+                nld[bar] = vi;
+                node_samples.push(nld);
+            }
+        }
+    }
+
+    let mut checked_profiles = 0usize;
+    for entry in std::fs::read_dir(repo_path("profiles")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("brf") {
+            continue;
+        }
+        let compiled_profile = Profile::load_from_file(&path, &lookups).unwrap();
+        assert!(!compiled_profile.way_block.program.ops.is_empty());
+
+        let mut ast_profile = compiled_profile.clone();
+        ast_profile.way_block.program.ops.clear();
+        ast_profile.node_block.program.ops.clear();
+
+        let mut bc_eval = ProfileEvaluator::new(&compiled_profile, &lookups.way, &lookups.node);
+        let mut ast_eval = ProfileEvaluator::new(&ast_profile, &lookups.way, &lookups.node);
+
+        for ld in &way_samples {
+            let r_bc = bc_eval.evaluate_way(ld);
+            let r_ast = ast_eval.evaluate_way(ld);
+            assert_eq!(
+                r_bc,
+                r_ast,
+                "Bytecode vs AST way mismatch on {:?}",
+                path.file_name()
+            );
+            for nld in &node_samples {
+                let n_bc = bc_eval.evaluate_node(nld);
+                let n_ast = ast_eval.evaluate_node(nld);
+                assert_eq!(
+                    n_bc,
+                    n_ast,
+                    "Bytecode vs AST node mismatch on {:?}",
+                    path.file_name()
+                );
+            }
+        }
+        checked_profiles += 1;
+    }
+    assert!(checked_profiles >= 7);
 }

@@ -176,6 +176,19 @@ pub trait CellProvider: Send + Sync {
         lon_idx: i32,
         lat_idx: i32,
     ) -> std::io::Result<Option<(DecodedMicroCache, u8)>>;
+
+    /// Loads a shared reference to a decoded `MicroCache` cell, allowing providers to serve
+    /// repeated requests from an internal cache without cloning decoded node vectors.
+    fn load_cell_shared(
+        &self,
+        lon_degree: i32,
+        lat_degree: i32,
+        lon_idx: i32,
+        lat_idx: i32,
+    ) -> std::io::Result<Option<(Arc<DecodedMicroCache>, u8)>> {
+        self.load_cell(lon_degree, lat_degree, lon_idx, lat_idx)
+            .map(|opt| opt.map(|(mc, elev)| (Arc::new(mc), elev)))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -495,7 +508,10 @@ impl RoutingGraph {
             }
         }
 
-        let mut cache = self.profile_cost_cache.write().unwrap();
+        let mut cache = self
+            .profile_cost_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let entry = cache
             .entry(profile.content_hash)
             .or_insert_with(|| Arc::new(ProfileCostTable::default()));
@@ -889,20 +905,15 @@ impl RoutingGraph {
     /// Lazily loads the `MicroCache` cell containing microdegree coordinate `(ilon, ilat)` if not already attempted.
     #[inline]
     pub fn ensure_cell_at_microdeg(&mut self, ilon: i32, ilat: i32) -> bool {
-        if self.cell_provider.0.is_none() {
+        let Some(provider) = self.cell_provider.0.clone() else {
             return false;
-        }
+        };
         let lon_deg = ilon.div_euclid(1_000_000);
         let lat_deg = ilat.div_euclid(1_000_000);
         let divisor = if let Some(&d) = self.cell_divisors.get(&(lon_deg, lat_deg)) {
             d
         } else {
-            let d = self
-                .cell_provider
-                .0
-                .as_ref()
-                .unwrap()
-                .divisor_for_degree(lon_deg, lat_deg);
+            let d = provider.divisor_for_degree(lon_deg, lat_deg);
             if d <= 0 {
                 return false;
             }
@@ -915,8 +926,7 @@ impl RoutingGraph {
         if self.loaded_cells.contains_key(&(lon_idx, lat_idx)) {
             return false;
         }
-        let provider = self.cell_provider.0.clone().unwrap();
-        match provider.load_cell(lon_deg, lat_deg, lon_idx, lat_idx) {
+        match provider.load_cell_shared(lon_deg, lat_deg, lon_idx, lat_idx) {
             Ok(Some((cache, elev_type))) => {
                 self.elevation_types.insert((lon_deg, lat_deg), elev_type);
                 self.loaded_cells.insert((lon_idx, lat_idx), true);

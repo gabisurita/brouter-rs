@@ -13,9 +13,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -29,7 +29,9 @@ use brouter_rs::dsl::lookups::LookupData;
 use brouter_rs::dsl::parser::Profile;
 use brouter_rs::graph::routing_graph::RoutingGraph;
 use brouter_rs::rd5::tile_manager::TileManager;
-use brouter_rs::routing::search::{AStarRouter, RouteRequest, RoutingOptions};
+use brouter_rs::routing::search::{
+    build_round_trip_waypoints, AStarRouter, RoundTripOptions, RouteRequest, RoutingOptions,
+};
 use brouter_rs::routing::{parse_lonlats, parse_nogo_polygons, parse_nogos};
 use brouter_rs::types::BoundingBox;
 
@@ -111,6 +113,30 @@ pub struct BRouterQueryParams {
     pub heading: Option<f64>,
     pub direction: Option<f64>,
     pub straight: Option<String>,
+    /// Optional per-request routing timeout in seconds (capped at 300 s).
+    pub timeout: Option<u64>,
+    /// Optional maximum popped A* nodes per search pass.
+    pub max_nodes: Option<usize>,
+    /// Optional round-trip search radius in meters (`roundTripDistance`).
+    #[serde(rename = "roundTripDistance")]
+    pub round_trip_distance: Option<f64>,
+    /// Optional number of circle points for round-trip generation (`roundTripPoints`).
+    #[serde(rename = "roundTripPoints")]
+    pub round_trip_points: Option<usize>,
+    /// Optional initial bearing in degrees for round-trip generation (`roundTripStartDirection`).
+    #[serde(rename = "roundTripStartDirection")]
+    pub round_trip_start_direction: Option<f64>,
+    /// Optional out-and-back flag for round-trip generation (`allowSamewayback`).
+    #[serde(rename = "allowSamewayback")]
+    pub allow_samewayback: Option<bool>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 #[allow(dead_code)]
@@ -331,12 +357,47 @@ async fn handle_brouter(
         }
     };
 
-    let parsed_lonlats = match parse_lonlats(lonlats_str, params.straight.as_deref()) {
-        Ok(p) => p,
-        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    let (coords, direct_legs) = if let Some(rt_dist) = params.round_trip_distance {
+        let pair = lonlats_str
+            .split(['|', ';'])
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or("");
+        let parts: Vec<&str> = pair.split(',').collect();
+        if parts.len() < 2 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Invalid start waypoint for round trip",
+            )
+                .into_response();
+        }
+        let lon = match parts[0].trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => return (StatusCode::BAD_REQUEST, "Invalid longitude").into_response(),
+        };
+        let lat = match parts[1].trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => return (StatusCode::BAD_REQUEST, "Invalid latitude").into_response(),
+        };
+        let rt_opts = RoundTripOptions {
+            distance_m: rt_dist,
+            points: params.round_trip_points.unwrap_or(5).clamp(2, 16),
+            start_direction_deg: params
+                .round_trip_start_direction
+                .or(params.direction)
+                .or(params.heading),
+            allow_samewayback: params.allow_samewayback.unwrap_or(false),
+        };
+        match build_round_trip_waypoints((lon, lat), rt_opts) {
+            Ok(wps) => (wps, Vec::new()),
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        }
+    } else {
+        let parsed_lonlats = match parse_lonlats(lonlats_str, params.straight.as_deref()) {
+            Ok(p) => p,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        };
+        (parsed_lonlats.waypoints, parsed_lonlats.direct_legs)
     };
-    let coords = parsed_lonlats.waypoints;
-    let direct_legs = parsed_lonlats.direct_legs;
 
     let alt_idx = params.alternativeidx.unwrap_or(0);
     if alt_idx > 3 {
@@ -381,6 +442,11 @@ async fn handle_brouter(
         (None, false)
     };
 
+    let timeout = Some(Duration::from_secs(params.timeout.unwrap_or(60).min(300)));
+    let max_nodes = params.max_nodes;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+
     let route_state = Arc::clone(&state);
     let route_profile = Arc::clone(&profile);
     let route_res = tokio::task::spawn_blocking(move || {
@@ -391,6 +457,9 @@ async fn handle_brouter(
             force_start_direction,
             turn_instruction_mode,
             direct_legs: &direct_legs,
+            cancel: Some(cancel_flag.as_ref()),
+            max_nodes,
+            timeout,
         };
         route_state.router.route(RouteRequest {
             graph: &*route_state.graph,
@@ -404,6 +473,12 @@ async fn handle_brouter(
 
     match route_res {
         Ok(Ok(route)) => format_route_response(&route, profile_name, format),
+        Ok(Err(brouter_rs::BrouterError::Timeout)) => {
+            (StatusCode::REQUEST_TIMEOUT, "Routing timed out").into_response()
+        }
+        Ok(Err(brouter_rs::BrouterError::Cancelled)) => {
+            (StatusCode::REQUEST_TIMEOUT, "Routing cancelled").into_response()
+        }
         Ok(Err(e)) => (StatusCode::NOT_FOUND, format!("Routing failed: {}", e)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

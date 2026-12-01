@@ -10,7 +10,7 @@
 //! High-performance profile evaluator computing costfactors, turncosts, and penalties
 //! over dense integer lookup data arrays without dynamic heap allocations.
 
-use super::ast::BExpr;
+use super::ast::{BExpr, CompiledProgram, Op};
 use super::lookups::ContextLookups;
 use super::parser::Profile;
 
@@ -108,6 +108,7 @@ pub struct ProfileEvaluator<'a> {
     pub way_vars: Vec<f32>,
     pub node_vars: Vec<f32>,
     pub node_foreign_var_0: Option<usize>,
+    eval_stack: Vec<f32>,
 }
 
 impl<'a> ProfileEvaluator<'a> {
@@ -131,6 +132,12 @@ impl<'a> ProfileEvaluator<'a> {
         node_vars[..copy_node_len].copy_from_slice(&profile.global_values[..copy_node_len]);
 
         let node_foreign_var_0 = profile.node_block.foreign_var_indices().into_iter().next();
+        let stack_cap = profile
+            .way_block
+            .program
+            .max_stack
+            .max(profile.node_block.program.max_stack)
+            .max(16);
 
         Self {
             profile,
@@ -139,24 +146,34 @@ impl<'a> ProfileEvaluator<'a> {
             way_vars,
             node_vars,
             node_foreign_var_0,
+            eval_stack: Vec::with_capacity(stack_cap),
         }
     }
 
     /// Evaluates a way segment using its dense lookup array.
     pub fn evaluate_way(&mut self, lookup_data: &[i32]) -> WayCostResult {
         // Reset local variables above min_write_idx
-        for i in self.profile.way_block.min_write_idx..self.way_vars.len() {
-            self.way_vars[i] = 0.0;
-        }
+        self.way_vars[self.profile.way_block.min_write_idx..].fill(0.0);
 
-        for stmt in &self.profile.way_block.statements {
-            Self::eval_expr(
-                stmt,
+        if !self.profile.way_block.program.ops.is_empty() {
+            Self::exec_program(
+                &self.profile.way_block.program,
                 lookup_data,
                 &mut self.way_vars,
                 self.way_lookups,
                 None,
+                &mut self.eval_stack,
             );
+        } else {
+            for stmt in &self.profile.way_block.statements {
+                Self::eval_expr(
+                    stmt,
+                    lookup_data,
+                    &mut self.way_vars,
+                    self.way_lookups,
+                    None,
+                );
+            }
         }
 
         // Extract evaluated built-in variables.
@@ -238,18 +255,27 @@ impl<'a> ProfileEvaluator<'a> {
 
     /// Evaluates a node using its dense lookup array.
     pub fn evaluate_node(&mut self, lookup_data: &[i32]) -> NodeCostResult {
-        for i in self.profile.node_block.min_write_idx..self.node_vars.len() {
-            self.node_vars[i] = 0.0;
-        }
+        self.node_vars[self.profile.node_block.min_write_idx..].fill(0.0);
 
-        for stmt in &self.profile.node_block.statements {
-            Self::eval_expr(
-                stmt,
+        if !self.profile.node_block.program.ops.is_empty() {
+            Self::exec_program(
+                &self.profile.node_block.program,
                 lookup_data,
                 &mut self.node_vars,
                 self.node_lookups,
                 Some(&self.way_vars),
+                &mut self.eval_stack,
             );
+        } else {
+            for stmt in &self.profile.node_block.statements {
+                Self::eval_expr(
+                    stmt,
+                    lookup_data,
+                    &mut self.node_vars,
+                    self.node_lookups,
+                    Some(&self.way_vars),
+                );
+            }
         }
 
         let get_node_var = |idx: usize| -> f32 {
@@ -266,6 +292,147 @@ impl<'a> ProfileEvaluator<'a> {
             initialcost: get_node_var(0),
             maxspeed: get_node_var(1),
             crossing_class: 0,
+        }
+    }
+
+    fn exec_program(
+        program: &CompiledProgram,
+        lookup_data: &[i32],
+        vars: &mut [f32],
+        lookups: &ContextLookups,
+        foreign_vars: Option<&[f32]>,
+        stack: &mut Vec<f32>,
+    ) {
+        stack.clear();
+        let ops = &program.ops;
+        let pool = &program.lookup_pool;
+        let mut pc = 0usize;
+        while pc < ops.len() {
+            match ops[pc] {
+                Op::PushNum(n) => {
+                    stack.push(n);
+                    pc += 1;
+                }
+                Op::LoadVar(idx) => {
+                    stack.push(vars[idx as usize]);
+                    pc += 1;
+                }
+                Op::LoadForeignVar(idx) => {
+                    let val = foreign_vars
+                        .and_then(|fv| fv.get(idx as usize).copied())
+                        .unwrap_or(0.0);
+                    stack.push(val);
+                    pc += 1;
+                }
+                Op::LoadTagVal(name_idx) => {
+                    let idx = name_idx as usize;
+                    let val = if idx < lookup_data.len() {
+                        lookups.get_lookup_value(idx, lookup_data[idx])
+                    } else {
+                        0.0
+                    };
+                    stack.push(val);
+                    pc += 1;
+                }
+                Op::LookupOne { name_idx, value } => {
+                    let idx = name_idx as usize;
+                    let matched = idx < lookup_data.len() && lookup_data[idx] == value;
+                    stack.push(if matched { 1.0 } else { 0.0 });
+                    pc += 1;
+                }
+                Op::LookupTwo { name_idx, v0, v1 } => {
+                    let idx = name_idx as usize;
+                    let matched = if idx < lookup_data.len() {
+                        let lv = lookup_data[idx];
+                        lv == v0 || lv == v1
+                    } else {
+                        false
+                    };
+                    stack.push(if matched { 1.0 } else { 0.0 });
+                    pc += 1;
+                }
+                Op::LookupSlice {
+                    name_idx,
+                    start,
+                    len,
+                } => {
+                    let idx = name_idx as usize;
+                    let matched = if idx < lookup_data.len() {
+                        let lv = lookup_data[idx];
+                        let s = start as usize;
+                        pool[s..s + len as usize].contains(&lv)
+                    } else {
+                        false
+                    };
+                    stack.push(if matched { 1.0 } else { 0.0 });
+                    pc += 1;
+                }
+                Op::Not => {
+                    if let Some(top) = stack.last_mut() {
+                        *top = if *top == 0.0 { 1.0 } else { 0.0 };
+                    }
+                    pc += 1;
+                }
+                Op::ToBool => {
+                    if let Some(top) = stack.last_mut() {
+                        *top = if *top != 0.0 { 1.0 } else { 0.0 };
+                    }
+                    pc += 1;
+                }
+                Op::Binary(op) => {
+                    let v2 = stack.pop().unwrap_or(0.0);
+                    let v1 = stack.pop().unwrap_or(0.0);
+                    stack.push(op.eval(v1, v2));
+                    pc += 1;
+                }
+                Op::OrShortCircuit(target) => {
+                    if stack.last().copied().unwrap_or(0.0) != 0.0 {
+                        if let Some(top) = stack.last_mut() {
+                            *top = 1.0;
+                        }
+                        pc = target as usize;
+                    } else {
+                        stack.pop();
+                        pc += 1;
+                    }
+                }
+                Op::AndShortCircuit(target) => {
+                    if stack.last().copied().unwrap_or(0.0) == 0.0 {
+                        if let Some(top) = stack.last_mut() {
+                            *top = 0.0;
+                        }
+                        pc = target as usize;
+                    } else {
+                        stack.pop();
+                        pc += 1;
+                    }
+                }
+                Op::JumpIfZero(target) => {
+                    let cond = stack.pop().unwrap_or(0.0);
+                    if cond == 0.0 {
+                        pc = target as usize;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                Op::Jump(target) => {
+                    pc = target as usize;
+                }
+                Op::StoreVarPop(idx) => {
+                    let v = stack.pop().unwrap_or(0.0);
+                    vars[idx as usize] = v;
+                    pc += 1;
+                }
+                Op::StoreVarPeek(idx) => {
+                    let v = stack.last().copied().unwrap_or(0.0);
+                    vars[idx as usize] = v;
+                    pc += 1;
+                }
+                Op::Pop => {
+                    stack.pop();
+                    pc += 1;
+                }
+            }
         }
     }
 

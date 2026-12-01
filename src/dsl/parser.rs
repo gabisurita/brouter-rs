@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use super::ast::{BExpr, BinaryOp};
+use super::ast::{BExpr, BinaryOp, CompiledProgram};
 use super::lookups::{ContextLookups, LookupData};
+use crate::error::BrouterError;
 
 pub const WAY_BUILTIN_VARIABLES: [&str; 22] = [
     "costfactor",
@@ -102,7 +103,9 @@ impl<'a> Tokenizer<'a> {
                 if ch.is_whitespace() || ch == '#' || ch == '(' || ch == ')' {
                     break;
                 }
-                word.push(self.next_char().unwrap());
+                if let Some(c) = self.next_char() {
+                    word.push(c);
+                }
             }
 
             if !word.is_empty() {
@@ -116,6 +119,7 @@ impl<'a> Tokenizer<'a> {
 #[derive(Debug, Clone)]
 pub struct ContextBlock {
     pub statements: Vec<BExpr>,
+    pub program: CompiledProgram,
     pub var_names: Vec<String>,
     pub var_map: HashMap<String, usize>,
     pub min_write_idx: usize,
@@ -124,6 +128,10 @@ pub struct ContextBlock {
 }
 
 impl ContextBlock {
+    /// Compiles `self.statements` into flat bytecode stored in `self.program`.
+    pub fn compile_bytecode(&mut self) {
+        self.program = CompiledProgram::compile(&self.statements);
+    }
     /// Returns true if any statement in this context block references a `ForeignVariable`.
     pub fn has_foreign_variables(&self) -> bool {
         self.statements.iter().any(|s| s.has_foreign_variable())
@@ -186,7 +194,10 @@ impl Profile {
         true
     }
 
-    pub fn load_from_file<P: AsRef<Path>>(path: P, lookups: &LookupData) -> Result<Self, String> {
+    pub fn load_from_file<P: AsRef<Path>>(
+        path: P,
+        lookups: &LookupData,
+    ) -> Result<Self, BrouterError> {
         Self::load_from_file_with_params(path, lookups, None)
     }
 
@@ -194,19 +205,24 @@ impl Profile {
         path: P,
         lookups: &LookupData,
         params: Option<&HashMap<String, String>>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BrouterError> {
         let name = path
             .as_ref()
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read profile file {:?}: {}", path.as_ref(), e))?;
+        let content = fs::read_to_string(&path).map_err(|e| {
+            BrouterError::Io(format!(
+                "Failed to read profile file {:?}: {}",
+                path.as_ref(),
+                e
+            ))
+        })?;
 
         Self::parse_with_params(&name, &content, lookups, params)
     }
 
-    pub fn parse(name: &str, content: &str, lookups: &LookupData) -> Result<Self, String> {
+    pub fn parse(name: &str, content: &str, lookups: &LookupData) -> Result<Self, BrouterError> {
         Self::parse_with_params(name, content, lookups, None)
     }
 
@@ -215,7 +231,7 @@ impl Profile {
         content: &str,
         lookups: &LookupData,
         params: Option<&HashMap<String, String>>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BrouterError> {
         // Collect tokens by section
         let mut tokenizer = Tokenizer::new(content);
         let mut model_class = None;
@@ -300,6 +316,8 @@ impl Profile {
         for stmt in &mut node_block.statements {
             resolve_foreign_vars(stmt, Some(&way_block))?;
         }
+        way_block.compile_bytecode();
+        node_block.compile_bytecode();
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(content, &mut hasher);
@@ -363,7 +381,10 @@ fn parse_no_start_ways(content: &str, way_lookups: &ContextLookups) -> Vec<(usiz
 /// contexts without one. Mirrors Java `BExpressionContext.getForeignVariableIdx`:
 /// an unknown context, an unknown variable, or a read of an inherited global
 /// variable is an error.
-fn resolve_foreign_vars(expr: &mut BExpr, way_block: Option<&ContextBlock>) -> Result<(), String> {
+fn resolve_foreign_vars(
+    expr: &mut BExpr,
+    way_block: Option<&ContextBlock>,
+) -> Result<(), BrouterError> {
     match expr {
         BExpr::ForeignVariable {
             context,
@@ -371,16 +392,17 @@ fn resolve_foreign_vars(expr: &mut BExpr, way_block: Option<&ContextBlock>) -> R
             var_idx,
         } => {
             let Some(way_block) = way_block.filter(|_| context == "way") else {
-                return Err(format!("unknown foreign context: {context}"));
+                return Err(BrouterError::ProfileParse(format!(
+                    "unknown foreign context: {context}"
+                )));
             };
-            let idx = *way_block
-                .var_map
-                .get(var_name)
-                .ok_or_else(|| format!("unknown variable: {context}:{var_name}"))?;
+            let idx = *way_block.var_map.get(var_name).ok_or_else(|| {
+                BrouterError::ProfileParse(format!("unknown variable: {context}:{var_name}"))
+            })?;
             if idx < way_block.min_write_idx {
-                return Err(format!(
+                return Err(BrouterError::ProfileParse(format!(
                     "bad access to global variable: {context}:{var_name}"
-                ));
+                )));
             }
             *var_idx = idx;
         }
@@ -410,7 +432,7 @@ fn compile_global_block(
     tokens: &[String],
     lookups: &ContextLookups,
     params: Option<&HashMap<String, String>>,
-) -> Result<(ContextBlock, Vec<f32>), String> {
+) -> Result<(ContextBlock, Vec<f32>), BrouterError> {
     let mut var_names = Vec::new();
     let mut var_map = HashMap::new();
     let mut statements = Vec::new();
@@ -425,9 +447,12 @@ fn compile_global_block(
             let val = match value.trim() {
                 "true" => 1.0,
                 "false" => 0.0,
-                s => s
-                    .parse::<f32>()
-                    .map_err(|e| format!("Invalid float parameter '{}={}': {}", key, value, e))?,
+                s => s.parse::<f32>().map_err(|e| {
+                    BrouterError::ProfileParse(format!(
+                        "Invalid float parameter '{}={}': {}",
+                        key, value, e
+                    ))
+                })?,
             };
             let idx = if let Some(&i) = var_map.get(key) {
                 i
@@ -474,6 +499,7 @@ fn compile_global_block(
     Ok((
         ContextBlock {
             statements,
+            program: CompiledProgram::default(),
             var_names,
             var_map,
             min_write_idx: 0,
@@ -491,7 +517,7 @@ fn compile_context_block(
     builtins: &[&str],
     global_block: &ContextBlock,
     global_values: &[f32],
-) -> Result<ContextBlock, String> {
+) -> Result<ContextBlock, BrouterError> {
     let mut var_names = Vec::new();
     let mut var_map = HashMap::new();
     let mut last_assigned_const = Vec::new();
@@ -532,6 +558,7 @@ fn compile_context_block(
     let num_vars = var_names.len();
     Ok(ContextBlock {
         statements,
+        program: CompiledProgram::default(),
         var_names,
         var_map,
         min_write_idx,
@@ -550,20 +577,27 @@ fn parse_statement(
     last_assigned_const: &mut Vec<Option<f32>>,
     protected_consts: &mut Vec<Option<f32>>,
     min_write_idx: usize,
-) -> Result<BExpr, String> {
+) -> Result<BExpr, BrouterError> {
     if *cursor >= tokens.len() {
-        return Err("Unexpected end of tokens".to_string());
+        return Err(BrouterError::ProfileParse(
+            "Unexpected end of tokens".to_string(),
+        ));
     }
 
     let op = &tokens[*cursor];
     *cursor += 1;
 
     if op != "assign" {
-        return Err(format!("Expected 'assign' statement, got '{}'", op));
+        return Err(BrouterError::ProfileParse(format!(
+            "Expected 'assign' statement, got '{}'",
+            op
+        )));
     }
 
     if *cursor >= tokens.len() {
-        return Err("Expected variable name after 'assign'".to_string());
+        return Err(BrouterError::ProfileParse(
+            "Expected variable name after 'assign'".to_string(),
+        ));
     }
 
     let var_name = tokens[*cursor].clone();
@@ -576,10 +610,10 @@ fn parse_statement(
 
     let var_idx = if let Some(&idx) = var_map.get(&var_name) {
         if idx < min_write_idx && min_write_idx > 0 {
-            return Err(format!(
+            return Err(BrouterError::ProfileParse(format!(
                 "Cannot assign to read-only inherited global variable '{}'",
                 var_name
-            ));
+            )));
         }
         idx
     } else {
@@ -618,14 +652,16 @@ fn parse_expression(
     var_map: &HashMap<String, usize>,
     last_assigned_const: &[Option<f32>],
     depth: usize,
-) -> Result<BExpr, String> {
+) -> Result<BExpr, BrouterError> {
     if depth > MAX_EXPR_DEPTH {
-        return Err(format!(
+        return Err(BrouterError::ProfileParse(format!(
             "Expression nesting exceeds maximum depth ({MAX_EXPR_DEPTH})"
-        ));
+        )));
     }
     if *cursor >= tokens.len() {
-        return Err("Unexpected end of expression tokens".to_string());
+        return Err(BrouterError::ProfileParse(
+            "Unexpected end of expression tokens".to_string(),
+        ));
     }
 
     let mut brackets = false;
@@ -635,7 +671,9 @@ fn parse_expression(
     if token == "(" {
         brackets = true;
         if *cursor >= tokens.len() {
-            return Err("Expected expression after '('".to_string());
+            return Err(BrouterError::ProfileParse(
+                "Expected expression after '('".to_string(),
+            ));
         }
         token = tokens[*cursor].clone();
         *cursor += 1;
@@ -765,9 +803,12 @@ fn parse_expression(
                 let name = &token[..eq_pos];
                 let values_str = &token[eq_pos + 1..];
 
-                let name_idx = lookups
-                    .get_name_idx(name)
-                    .ok_or_else(|| format!("Unknown lookup name in profile: '{}'", name))?;
+                let name_idx = lookups.get_name_idx(name).ok_or_else(|| {
+                    BrouterError::ProfileParse(format!(
+                        "Unknown lookup name in profile: '{}'",
+                        name
+                    ))
+                })?;
 
                 let allowed_values: Vec<i32> = if values_str.is_empty() {
                     vec![0] // Empty tag match
@@ -775,7 +816,10 @@ fn parse_expression(
                     let mut vals = Vec::new();
                     for v in values_str.split('|') {
                         let v_idx = lookups.get_value_idx(name_idx, v).ok_or_else(|| {
-                            format!("Unknown lookup value in profile: '{}={}'", name, v)
+                            BrouterError::ProfileParse(format!(
+                                "Unknown lookup value in profile: '{}={}'",
+                                name, v
+                            ))
                         })?;
                         vals.push(v_idx);
                     }
@@ -788,9 +832,9 @@ fn parse_expression(
                 }
             } else if let Some(rest) = token.strip_prefix("v:") {
                 // 2. Numerical tag extraction: v:<tag>
-                let name_idx = lookups
-                    .get_name_idx(rest)
-                    .ok_or_else(|| format!("Unknown tag for v: '{}'", rest))?;
+                let name_idx = lookups.get_name_idx(rest).ok_or_else(|| {
+                    BrouterError::ProfileParse(format!("Unknown tag for v: '{}'", rest))
+                })?;
                 BExpr::VariableGet(name_idx)
             } else if let Some(colon_pos) = token.find(':') {
                 // 3. Foreign context variable: <context>:<var>
@@ -812,7 +856,10 @@ fn parse_expression(
                 // 5. Number literal
                 BExpr::Number(val)
             } else {
-                return Err(format!("Unknown expression token: '{}'", token));
+                return Err(BrouterError::ProfileParse(format!(
+                    "Unknown expression token: '{}'",
+                    token
+                )));
             }
         }
     };
@@ -824,14 +871,20 @@ fn parse_expression(
     Ok(expr.optimize())
 }
 
-fn expect_token(tokens: &[String], cursor: &mut usize, expected: &str) -> Result<(), String> {
+fn expect_token(tokens: &[String], cursor: &mut usize, expected: &str) -> Result<(), BrouterError> {
     if *cursor >= tokens.len() {
-        return Err(format!("Expected '{}', got end of tokens", expected));
+        return Err(BrouterError::ProfileParse(format!(
+            "Expected '{}', got end of tokens",
+            expected
+        )));
     }
     let actual = &tokens[*cursor];
     *cursor += 1;
     if actual != expected {
-        return Err(format!("Expected '{}', got '{}'", expected, actual));
+        return Err(BrouterError::ProfileParse(format!(
+            "Expected '{}', got '{}'",
+            expected, actual
+        )));
     }
     Ok(())
 }

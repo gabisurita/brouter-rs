@@ -132,7 +132,10 @@ pub fn slice_between_crosspoints(
             }
         }
     }
-    if t_pt.lon != sliced.last().unwrap().lon || t_pt.lat != sliced.last().unwrap().lat {
+    if sliced
+        .last()
+        .is_none_or(|last| t_pt.lon != last.lon || t_pt.lat != last.lat)
+    {
         sliced.push(t_pt);
     }
     Some(sliced)

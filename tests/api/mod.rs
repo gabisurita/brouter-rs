@@ -523,3 +523,53 @@ async fn test_server_hardening_profile_validation_headers_and_bounded_cache() {
         .unwrap()
         .contains_key("custom_item_259"));
 }
+
+#[tokio::test]
+async fn test_brouter_round_trip_and_timeout_endpoints() {
+    let Some(app) = get_test_app() else {
+        return;
+    };
+
+    // 1. Round trip starting and ending near Clapham Common
+    let uri_rt = "/brouter?lonlats=-0.143613,51.462414&profile=fastbike&format=geojson&roundTripDistance=1200&roundTripPoints=4&roundTripStartDirection=45";
+    let resp_rt = app
+        .clone()
+        .oneshot(Request::builder().uri(uri_rt).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp_rt.status(), StatusCode::OK);
+    let body_rt = resp_rt.into_body().collect().await.unwrap().to_bytes();
+    let json_rt: serde_json::Value = serde_json::from_slice(&body_rt).unwrap();
+    let dist: f64 = json_rt["features"][0]["properties"]["track-length"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let coords = json_rt["features"][0]["geometry"]["coordinates"]
+        .as_array()
+        .unwrap();
+    assert!(dist > 2_000.0, "Round trip should cover > 2 km, got {dist}");
+    let first = &coords[0];
+    let last = coords.last().unwrap();
+    let start_end_gap = ((first[0].as_f64().unwrap() - last[0].as_f64().unwrap()).powi(2)
+        + (first[1].as_f64().unwrap() - last[1].as_f64().unwrap()).powi(2))
+    .sqrt();
+    assert!(
+        start_end_gap < 0.002,
+        "Round trip should start and end near the same point, gap={start_end_gap}"
+    );
+
+    // 2. Zero timeout returns 408 Request Timeout
+    let uri_timeout =
+        "/brouter?lonlats=-0.143613,51.462414|-0.055296,51.544998&profile=fastbike&timeout=0";
+    let resp_timeout = app
+        .oneshot(
+            Request::builder()
+                .uri(uri_timeout)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_timeout.status(), StatusCode::REQUEST_TIMEOUT);
+}

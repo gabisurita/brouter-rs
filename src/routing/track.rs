@@ -14,6 +14,7 @@
 
 use super::cost::{KinematicConfig, GRAVITY};
 use super::voice::{aggregate_messages, VoiceHint, WayMessage};
+use crate::error::BrouterError;
 use crate::graph::routing_graph::RoutingGraph;
 use crate::graph::spatial::{self, distance};
 use crate::types::{Cost, Distance, Joules, Point2D, Seconds};
@@ -63,7 +64,7 @@ pub struct RouteResult {
 
 impl RouteResult {
     /// Merges multiple sequential route legs into a single continuous route.
-    pub fn merge(legs: Vec<RouteResult>) -> Result<Self, String> {
+    pub fn merge(legs: Vec<RouteResult>) -> Result<Self, BrouterError> {
         Self::merge_with_via_correction(legs, 0.0)
     }
 
@@ -72,12 +73,11 @@ impl RouteResult {
     pub fn merge_with_via_correction(
         legs: Vec<RouteResult>,
         max_via_correction_dist_m: f64,
-    ) -> Result<Self, String> {
-        if legs.is_empty() {
-            return Err("Cannot merge empty route legs".to_string());
-        }
+    ) -> Result<Self, BrouterError> {
         let mut iter = legs.into_iter();
-        let mut merged = iter.next().unwrap();
+        let mut merged = iter.next().ok_or_else(|| {
+            BrouterError::InvalidInput("Cannot merge empty route legs".to_string())
+        })?;
         for mut leg in iter {
             if max_via_correction_dist_m > 0.0 {
                 merged.snap_path_connection(&mut leg, max_via_correction_dist_m);

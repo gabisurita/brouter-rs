@@ -122,7 +122,220 @@ pub enum BExpr {
     Assign { var_idx: usize, expr: Box<BExpr> },
 }
 
+/// Flat stack-machine instruction compiled from [`BExpr`] for fast non-recursive evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    PushNum(f32),
+    LoadVar(u32),
+    LoadForeignVar(u32),
+    LoadTagVal(u32),
+    LookupOne { name_idx: u32, value: i32 },
+    LookupTwo { name_idx: u16, v0: i32, v1: i32 },
+    LookupSlice { name_idx: u32, start: u32, len: u32 },
+    Not,
+    ToBool,
+    Binary(BinaryOp),
+    OrShortCircuit(u32),
+    AndShortCircuit(u32),
+    JumpIfZero(u32),
+    Jump(u32),
+    StoreVarPop(u32),
+    StoreVarPeek(u32),
+    Pop,
+}
+
+/// Compiled flat bytecode representation of a [`super::parser::ContextBlock`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompiledProgram {
+    pub ops: Vec<Op>,
+    pub lookup_pool: Vec<i32>,
+    pub max_stack: usize,
+}
+
+impl CompiledProgram {
+    /// Compiles a list of context statements into flat stack-machine bytecode.
+    pub fn compile(statements: &[BExpr]) -> Self {
+        let mut compiler = ProgramCompiler {
+            ops: Vec::with_capacity(statements.len() * 8),
+            lookup_pool: Vec::new(),
+            cur_stack: 0,
+            max_stack: 0,
+        };
+        for stmt in statements {
+            compiler.compile_statement(stmt);
+        }
+        CompiledProgram {
+            ops: compiler.ops,
+            lookup_pool: compiler.lookup_pool,
+            max_stack: compiler.max_stack,
+        }
+    }
+}
+
+struct ProgramCompiler {
+    ops: Vec<Op>,
+    lookup_pool: Vec<i32>,
+    cur_stack: usize,
+    max_stack: usize,
+}
+
+impl ProgramCompiler {
+    #[inline]
+    fn push_stack(&mut self) {
+        self.cur_stack += 1;
+        if self.cur_stack > self.max_stack {
+            self.max_stack = self.cur_stack;
+        }
+    }
+
+    #[inline]
+    fn pop_stack(&mut self) {
+        self.cur_stack = self.cur_stack.saturating_sub(1);
+    }
+
+    fn compile_statement(&mut self, stmt: &BExpr) {
+        match stmt {
+            BExpr::Assign { var_idx, expr } => {
+                self.compile_expr(expr);
+                self.ops.push(Op::StoreVarPop(*var_idx as u32));
+                self.pop_stack();
+            }
+            other => {
+                self.compile_expr(other);
+                self.ops.push(Op::Pop);
+                self.pop_stack();
+            }
+        }
+    }
+
+    fn compile_expr(&mut self, expr: &BExpr) {
+        match expr {
+            BExpr::Number(n) => {
+                self.ops.push(Op::PushNum(*n));
+                self.push_stack();
+            }
+            BExpr::Variable(idx) => {
+                self.ops.push(Op::LoadVar(*idx as u32));
+                self.push_stack();
+            }
+            BExpr::ForeignVariable { var_idx, .. } => {
+                self.ops.push(Op::LoadForeignVar(*var_idx as u32));
+                self.push_stack();
+            }
+            BExpr::VariableGet(name_idx) => {
+                self.ops.push(Op::LoadTagVal(*name_idx as u32));
+                self.push_stack();
+            }
+            BExpr::Lookup {
+                name_idx,
+                allowed_values,
+            } => {
+                match allowed_values.as_slice() {
+                    [] => self.ops.push(Op::PushNum(0.0)),
+                    &[v0] => self.ops.push(Op::LookupOne {
+                        name_idx: *name_idx as u32,
+                        value: v0,
+                    }),
+                    &[v0, v1] if *name_idx <= u16::MAX as usize => self.ops.push(Op::LookupTwo {
+                        name_idx: *name_idx as u16,
+                        v0,
+                        v1,
+                    }),
+                    vals => {
+                        let start = self.lookup_pool.len() as u32;
+                        self.lookup_pool.extend_from_slice(vals);
+                        self.ops.push(Op::LookupSlice {
+                            name_idx: *name_idx as u32,
+                            start,
+                            len: vals.len() as u32,
+                        });
+                    }
+                }
+                self.push_stack();
+            }
+            BExpr::Not(inner) => {
+                self.compile_expr(inner);
+                self.ops.push(Op::Not);
+            }
+            BExpr::Binary { op, left, right } => match op {
+                BinaryOp::Or if !right.has_assign() => {
+                    self.compile_expr(left);
+                    let sc_pos = self.ops.len();
+                    self.ops.push(Op::OrShortCircuit(0));
+                    self.pop_stack();
+                    self.compile_expr(right);
+                    if !right.is_boolean() {
+                        self.ops.push(Op::ToBool);
+                    }
+                    let end_pc = self.ops.len() as u32;
+                    self.ops[sc_pos] = Op::OrShortCircuit(end_pc);
+                }
+                BinaryOp::And if !right.has_assign() => {
+                    self.compile_expr(left);
+                    let sc_pos = self.ops.len();
+                    self.ops.push(Op::AndShortCircuit(0));
+                    self.pop_stack();
+                    self.compile_expr(right);
+                    if !right.is_boolean() {
+                        self.ops.push(Op::ToBool);
+                    }
+                    let end_pc = self.ops.len() as u32;
+                    self.ops[sc_pos] = Op::AndShortCircuit(end_pc);
+                }
+                _ => {
+                    self.compile_expr(left);
+                    self.compile_expr(right);
+                    self.ops.push(Op::Binary(*op));
+                    self.pop_stack();
+                }
+            },
+            BExpr::Switch {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.compile_expr(cond);
+                let jz_pos = self.ops.len();
+                self.ops.push(Op::JumpIfZero(0));
+                self.pop_stack();
+                let base_stack = self.cur_stack;
+
+                self.compile_expr(then_expr);
+                let jmp_pos = self.ops.len();
+                self.ops.push(Op::Jump(0));
+
+                let else_pc = self.ops.len() as u32;
+                self.ops[jz_pos] = Op::JumpIfZero(else_pc);
+                self.cur_stack = base_stack;
+                self.compile_expr(else_expr);
+
+                let end_pc = self.ops.len() as u32;
+                self.ops[jmp_pos] = Op::Jump(end_pc);
+            }
+            BExpr::Assign { var_idx, expr } => {
+                self.compile_expr(expr);
+                self.ops.push(Op::StoreVarPeek(*var_idx as u32));
+            }
+        }
+    }
+}
+
 impl BExpr {
+    /// Returns true if this expression subtree contains any `Assign` node.
+    pub fn has_assign(&self) -> bool {
+        match self {
+            BExpr::Assign { .. } => true,
+            BExpr::Not(e) => e.has_assign(),
+            BExpr::Binary { left, right, .. } => left.has_assign() || right.has_assign(),
+            BExpr::Switch {
+                cond,
+                then_expr,
+                else_expr,
+            } => cond.has_assign() || then_expr.has_assign() || else_expr.has_assign(),
+            _ => false,
+        }
+    }
+
     /// Returns true if evaluating this expression can only produce `0.0` or `1.0`.
     pub fn is_boolean(&self) -> bool {
         match self {

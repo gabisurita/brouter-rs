@@ -213,6 +213,17 @@ pub fn get_direction(p1: Point2D, p2: Point2D) -> f64 {
     normalize(res)
 }
 
+/// Computes the destination coordinate `(ilon, ilat)` at `distance_m` meters along compass bearing
+/// `angle_deg` (`0°` = North, `90°` = East), matching `CheapRuler.destination`.
+#[inline]
+pub fn destination(lon1: i32, lat1: i32, distance_m: f64, angle_deg: f64) -> Point2D {
+    let scales = get_lon_lat_to_meter_scales(lat1);
+    let rad = (90.0 - angle_deg).to_radians();
+    let lon2 = (0.5 + lon1 as f64 + rad.cos() * distance_m / scales[0]).floor() as i32;
+    let lat2 = (0.5 + lat1 as f64 + rad.sin() * distance_m / scales[1]).floor() as i32;
+    Point2D::new(lon2, lat2)
+}
+
 /// Normalizes an angle into `[0.0, 360.0)`.
 #[inline]
 pub fn normalize(a: f64) -> f64 {

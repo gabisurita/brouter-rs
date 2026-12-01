@@ -24,31 +24,34 @@ pub trait TagValueValidator: Sync {
     fn access_type(&self, data: &[u8]) -> i32;
 }
 
-/// Node in the Huffman prefix tree.
+/// Flat node in the Huffman prefix tree stored inside [`TagValueCoder`].
 pub enum HuffmanNode {
-    Branch {
-        child1: Box<HuffmanNode>,
-        child2: Box<HuffmanNode>,
-    },
+    Branch { child1: u32, child2: u32 },
     Leaf(Option<TagValueWrapper>),
 }
 
-/// TagValueCoder decodes tag descriptions using a Huffman prefix tree.
+/// TagValueCoder decodes tag descriptions using a flat Huffman prefix tree.
 ///
 /// Corresponds to Java class `btools.codec.TagValueCoder`.
 /// MicroCache cells encode a prefix tree header defining a dictionary of tag bitmasks.
 pub struct TagValueCoder {
-    pub tree: HuffmanNode,
+    pub nodes: Vec<HuffmanNode>,
 }
 
 const MAX_HUFFMAN_DEPTH: usize = 64;
+const MAX_HUFFMAN_NODES: usize = 65_536;
 const MAX_TAG_BUF_LEN: usize = 4096;
+
+struct DecodeScratch {
+    entries: Vec<(i32, i32)>,
+    encode_buf: Vec<u8>,
+}
 
 impl TagValueCoder {
     /// Decodes the Huffman dictionary from the bitstream.
     pub fn new(bc: &mut StatCoderContext, validator: Option<&dyn TagValueValidator>) -> Self {
         Self::try_new(bc, validator).unwrap_or(Self {
-            tree: HuffmanNode::Leaf(None),
+            nodes: vec![HuffmanNode::Leaf(None)],
         })
     }
 
@@ -57,16 +60,23 @@ impl TagValueCoder {
         bc: &mut StatCoderContext,
         validator: Option<&dyn TagValueValidator>,
     ) -> std::io::Result<Self> {
-        let tree = Self::decode_tree_checked(&mut bc.bit_coder, validator, 0)?;
-        Ok(Self { tree })
+        let mut nodes = Vec::with_capacity(32);
+        let mut scratch = DecodeScratch {
+            entries: Vec::with_capacity(16),
+            encode_buf: vec![0u8; 256],
+        };
+        Self::decode_tree_into(&mut bc.bit_coder, validator, 0, &mut nodes, &mut scratch)?;
+        Ok(Self { nodes })
     }
 
-    fn decode_tree_checked(
+    fn decode_tree_into(
         bc: &mut BitCoderContext,
         validator: Option<&dyn TagValueValidator>,
         depth: usize,
-    ) -> std::io::Result<HuffmanNode> {
-        if depth > MAX_HUFFMAN_DEPTH || bc.is_past_eof() {
+        nodes: &mut Vec<HuffmanNode>,
+        scratch: &mut DecodeScratch,
+    ) -> std::io::Result<u32> {
+        if depth > MAX_HUFFMAN_DEPTH || nodes.len() >= MAX_HUFFMAN_NODES || bc.is_past_eof() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "Malformed or truncated Huffman tag tree",
@@ -79,15 +89,18 @@ impl TagValueCoder {
                 "Truncated Huffman tag tree",
             ));
         }
+        let idx = nodes.len() as u32;
+        nodes.push(HuffmanNode::Leaf(None));
         if is_node {
-            let child1 = Box::new(Self::decode_tree_checked(bc, validator, depth + 1)?);
-            let child2 = Box::new(Self::decode_tree_checked(bc, validator, depth + 1)?);
-            return Ok(HuffmanNode::Branch { child1, child2 });
+            let child1 = Self::decode_tree_into(bc, validator, depth + 1, nodes, scratch)?;
+            let child2 = Self::decode_tree_into(bc, validator, depth + 1, nodes, scratch)?;
+            nodes[idx as usize] = HuffmanNode::Branch { child1, child2 };
+            return Ok(idx);
         }
 
         let mut inum = 0i32;
         let mut last_encoded_inum = 0i32;
-        let mut entries: Vec<(i32, i32)> = Vec::new();
+        scratch.entries.clear();
 
         loop {
             let delta = bc.decode_var_bits();
@@ -97,8 +110,8 @@ impl TagValueCoder {
                     "Malformed tag index delta in Huffman leaf",
                 ));
             }
-            if entries.is_empty() && delta == 0 {
-                return Ok(HuffmanNode::Leaf(None));
+            if scratch.entries.is_empty() && delta == 0 {
+                return Ok(idx);
             }
             if delta == 0 {
                 break;
@@ -119,9 +132,9 @@ impl TagValueCoder {
             };
 
             if used {
-                entries.push((inum - last_encoded_inum, data));
+                scratch.entries.push((inum - last_encoded_inum, data));
                 last_encoded_inum = inum;
-                if entries.len() > MAX_TAG_BUF_LEN {
+                if scratch.entries.len() > MAX_TAG_BUF_LEN {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "Huffman leaf tag set exceeds maximum length",
@@ -130,58 +143,66 @@ impl TagValueCoder {
             }
         }
 
-        let mut cap = (entries.len() * 6 + 16).clamp(64, MAX_TAG_BUF_LEN);
-        let res = loop {
-            let mut buffer = vec![0u8; cap];
+        let needed_cap = (scratch.entries.len() * 6 + 16).clamp(64, MAX_TAG_BUF_LEN);
+        if scratch.encode_buf.len() < needed_cap {
+            scratch.encode_buf.resize(needed_cap, 0);
+        }
+        let encoded_len = loop {
             let len = {
-                let mut ctx = BitCoderContext::new(&mut buffer);
-                for &(delta_inum, data) in &entries {
+                let mut ctx = BitCoderContext::new(&mut scratch.encode_buf);
+                for &(delta_inum, data) in &scratch.entries {
                     ctx.encode_var_bits(delta_inum);
                     ctx.encode_var_bits(data);
                 }
                 ctx.encode_var_bits(0);
                 ctx.close_and_get_encoded_length()
             };
-            if len <= buffer.len() {
-                buffer.truncate(len);
-                break buffer;
+            if len <= scratch.encode_buf.len() {
+                break len;
             }
-            if cap >= MAX_TAG_BUF_LEN {
+            if scratch.encode_buf.len() >= MAX_TAG_BUF_LEN {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "Encoded Huffman tag set exceeds maximum buffer size",
                 ));
             }
-            cap = MAX_TAG_BUF_LEN;
+            scratch.encode_buf.resize(MAX_TAG_BUF_LEN, 0);
         };
 
+        let encoded_slice = &scratch.encode_buf[..encoded_len];
         let access_type = match validator {
-            Some(v) => v.access_type(&res),
+            Some(v) => v.access_type(encoded_slice),
             None => 2,
         };
 
         if access_type > 0 {
-            Ok(HuffmanNode::Leaf(Some(TagValueWrapper {
-                data: res,
+            nodes[idx as usize] = HuffmanNode::Leaf(Some(TagValueWrapper {
+                data: encoded_slice.to_vec(),
                 access_type,
-            })))
-        } else {
-            Ok(HuffmanNode::Leaf(None))
+            }));
         }
+        Ok(idx)
+    }
+
+    /// Decodes the next tag value set from the bitstream as a borrowed reference into the tree.
+    #[inline]
+    pub fn decode_tag_value_set_ref(&self, bc: &mut StatCoderContext) -> Option<&TagValueWrapper> {
+        let mut idx = 0usize;
+        while let Some(node) = self.nodes.get(idx) {
+            match node {
+                HuffmanNode::Branch { child1, child2 } => {
+                    let bit = bc.decode_bit();
+                    idx = if bit { *child2 } else { *child1 } as usize;
+                }
+                HuffmanNode::Leaf(wrapper) => return wrapper.as_ref(),
+            }
+        }
+        None
     }
 
     /// Decodes the next tag value set from the bitstream using the Huffman tree.
+    #[inline]
     pub fn decode_tag_value_set(&self, bc: &mut StatCoderContext) -> Option<TagValueWrapper> {
-        let mut current = &self.tree;
-        while let HuffmanNode::Branch { child1, child2 } = current {
-            let bit = bc.decode_bit();
-            current = if bit { child2 } else { child1 };
-        }
-
-        if let HuffmanNode::Leaf(ref wrapper) = current {
-            wrapper.clone()
-        } else {
-            None
-        }
+        self.decode_tag_value_set_ref(bc).cloned()
     }
 }

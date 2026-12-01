@@ -242,11 +242,11 @@ impl QuadHeap {
 
     #[inline(always)]
     pub fn pop(&mut self) -> Option<HeapItem> {
+        let last = self.data.pop()?;
         if self.data.is_empty() {
-            return None;
+            return Some(last);
         }
         let root = self.data[0];
-        let last = self.data.pop().unwrap();
         let len = self.data.len();
         if len > 0 {
             let mut hole = 0;

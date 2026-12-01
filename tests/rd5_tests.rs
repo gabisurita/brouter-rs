@@ -215,3 +215,66 @@ fn test_file_rd5_segment_reader_does_not_cache_missing_file() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_lazy_rd5_provider_caches_decoded_cells() {
+    use brouter_rs::graph::routing_graph::CellProvider;
+    use brouter_rs::rd5::rd5_slice::{FileRd5SegmentReader, LazyRd5Provider, Rd5SegmentReader};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let path = Path::new("data/segments4/W5_N50.rd5");
+    if !path.exists() {
+        return;
+    }
+
+    struct CountingReader {
+        inner: FileRd5SegmentReader,
+        reads: AtomicUsize,
+    }
+    impl Rd5SegmentReader for CountingReader {
+        fn segment_len(&self, segment_name: &str) -> Option<u64> {
+            self.inner.segment_len(segment_name)
+        }
+        fn read_range(&self, segment_name: &str, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_range(segment_name, start, end)
+        }
+    }
+
+    let reader = Arc::new(CountingReader {
+        inner: FileRd5SegmentReader::new("data/segments4"),
+        reads: AtomicUsize::new(0),
+    });
+    let provider = LazyRd5Provider::with_cell_cache_capacity(Arc::clone(&reader) as _, 8);
+
+    // Central London cell (-0.1278, 51.5074) -> ilon=179872200, ilat=141507400
+    let lon_deg = 179;
+    let lat_deg = 141;
+    let divisor = provider.divisor_for_degree(lon_deg, lat_deg);
+    assert!(divisor > 0);
+    let cell_size = 1_000_000 / divisor;
+    let lon_idx = 179_872_200i32.div_euclid(cell_size);
+    let lat_idx = 141_507_400i32.div_euclid(cell_size);
+
+    let first = provider
+        .load_cell_shared(lon_deg, lat_deg, lon_idx, lat_idx)
+        .unwrap()
+        .expect("London cell should be non-empty");
+    let reads_after_first = reader.reads.load(Ordering::Relaxed);
+    assert_eq!(provider.cached_cell_count(), 1);
+
+    let second = provider
+        .load_cell_shared(lon_deg, lat_deg, lon_idx, lat_idx)
+        .unwrap()
+        .expect("Cached London cell should be returned");
+    assert_eq!(
+        reader.reads.load(Ordering::Relaxed),
+        reads_after_first,
+        "Second load of the same cell must hit cache without disk I/O"
+    );
+    assert!(Arc::ptr_eq(&first.0, &second.0));
+
+    provider.clear_cache();
+    assert_eq!(provider.cached_cell_count(), 0);
+}

@@ -85,19 +85,21 @@ impl TileManager {
 
     /// Opens or retrieves an existing PhysicalFile for the given tile name (e.g., "W5_N50").
     pub fn get_physical_file(&mut self, filename_base: &str) -> io::Result<&mut PhysicalFile> {
-        if !self.files.contains_key(filename_base) {
-            let path = self.segment_dir.join(format!("{}.rd5", filename_base));
-            if !path.exists() {
-                return Err(Error::new(
-                    ErrorKind::NotFound,
-                    format!("RD5 segment file not found: {:?}", path),
-                ));
+        use std::collections::hash_map::Entry;
+        match self.files.entry(filename_base.to_string()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let path = self.segment_dir.join(format!("{}.rd5", filename_base));
+                if !path.exists() {
+                    return Err(Error::new(
+                        ErrorKind::NotFound,
+                        format!("RD5 segment file not found: {:?}", path),
+                    ));
+                }
+                let pf = PhysicalFile::open(&path)?;
+                Ok(entry.insert(pf))
             }
-            let pf = PhysicalFile::open(&path)?;
-            self.files.insert(filename_base.to_string(), pf);
         }
-
-        Ok(self.files.get_mut(filename_base).unwrap())
     }
 
     /// Returns the elevation type (1 = 1-arcsec, 3 = 3-arcsec) for the given 1°×1° square.

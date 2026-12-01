@@ -6,6 +6,7 @@
 //! # Summary
 //! Circular, polyline, and polygon avoid areas for routing constraints.
 
+use crate::error::BrouterError;
 use crate::graph::spatial::{distance, get_lon_lat_to_meter_scales, lat_to_ilat, lon_to_ilon};
 use crate::types::{Point2D, Point3D};
 
@@ -205,13 +206,15 @@ pub struct ParsedLonLats {
 pub fn parse_lonlats(
     lonlats_str: &str,
     straight_str: Option<&str>,
-) -> Result<ParsedLonLats, String> {
+) -> Result<ParsedLonLats, BrouterError> {
     let pairs: Vec<&str> = lonlats_str
         .split(['|', ';'])
         .filter(|s| !s.trim().is_empty())
         .collect();
     if pairs.len() < 2 {
-        return Err("At least two waypoints required in 'lonlats'".to_string());
+        return Err(BrouterError::InvalidInput(
+            "At least two waypoints required in 'lonlats'".to_string(),
+        ));
     }
 
     let mut waypoints = Vec::with_capacity(pairs.len());
@@ -219,21 +222,24 @@ pub fn parse_lonlats(
     for (idx, pair) in pairs.iter().enumerate() {
         let parts: Vec<&str> = pair.split(',').collect();
         if parts.len() < 2 {
-            return Err(format!("Invalid waypoint coordinate pair: {}", pair));
+            return Err(BrouterError::InvalidInput(format!(
+                "Invalid waypoint coordinate pair: {}",
+                pair
+            )));
         }
         let lon: f64 = parts[0]
             .trim()
             .parse()
-            .map_err(|_| "Invalid longitude".to_string())?;
+            .map_err(|_| BrouterError::InvalidInput("Invalid longitude".to_string()))?;
         let lat: f64 = parts[1]
             .trim()
             .parse()
-            .map_err(|_| "Invalid latitude".to_string())?;
+            .map_err(|_| BrouterError::InvalidInput("Invalid latitude".to_string()))?;
         if !lon.is_finite() {
-            return Err("Invalid longitude".to_string());
+            return Err(BrouterError::InvalidInput("Invalid longitude".to_string()));
         }
         if !lat.is_finite() {
-            return Err("Invalid latitude".to_string());
+            return Err(BrouterError::InvalidInput("Invalid latitude".to_string()));
         }
         if parts.len() > 2 && parts[2].trim().eq_ignore_ascii_case("d") {
             direct_flags[idx] = true;

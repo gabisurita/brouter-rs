@@ -144,24 +144,196 @@ struct Rd5SquareIndex {
 }
 
 type SquareIndexEntry = Option<std::sync::Arc<Rd5SquareIndex>>;
+type CellCacheKey = (i32, i32, i32, i32);
+type CachedCellEntry = (std::sync::Arc<DecodedMicroCache>, u8);
+
+/// Default maximum number of decoded `MicroCache` cells cached by [`LazyRd5Provider`].
+pub const DEFAULT_CELL_CACHE_CAPACITY: usize = 512;
+
+struct LruCellNode {
+    key: CellCacheKey,
+    value: CachedCellEntry,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct CellLruCache {
+    max_entries: usize,
+    map: std::collections::HashMap<CellCacheKey, usize>,
+    nodes: Vec<Option<LruCellNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl CellLruCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            map: std::collections::HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match &self.nodes[idx] {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(h_node) = self.nodes[h].as_mut() {
+                h_node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn get(&mut self, key: CellCacheKey) -> Option<CachedCellEntry> {
+        let &idx = self.map.get(&key)?;
+        if self.head != Some(idx) {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+        self.nodes[idx]
+            .as_ref()
+            .map(|n| (std::sync::Arc::clone(&n.value.0), n.value.1))
+    }
+
+    fn insert(&mut self, key: CellCacheKey, value: CachedCellEntry) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.value = value;
+            }
+            if self.head != Some(idx) {
+                self.unlink(idx);
+                self.push_front(idx);
+            }
+            return;
+        }
+        if self.map.len() >= self.max_entries {
+            if let Some(evict_idx) = self.tail {
+                self.unlink(evict_idx);
+                if let Some(old) = self.nodes[evict_idx].take() {
+                    self.map.remove(&old.key);
+                }
+                self.free.push(evict_idx);
+            }
+        }
+        let node = LruCellNode {
+            key,
+            value,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_front(idx);
+        self.map.insert(key, idx);
+    }
+
+    fn remove_segment(&mut self, segment_name: &str) {
+        let to_remove: Vec<(CellCacheKey, usize)> = self
+            .map
+            .iter()
+            .filter(|&(&(lon_deg, lat_deg, _, _), _)| {
+                LazyRd5Provider::segment_name_for_degree(lon_deg, lat_deg) == segment_name
+            })
+            .map(|(&k, &idx)| (k, idx))
+            .collect();
+        for (key, idx) in to_remove {
+            self.unlink(idx);
+            self.nodes[idx] = None;
+            self.map.remove(&key);
+            self.free.push(idx);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
 
 /// Lazy on-demand `1/80°` (`MicroCache`) cell provider backed by an `Rd5SegmentReader`.
 /// Reads only the 313-byte segment header/trailer, 25.6 KB square sub-index, and individual ~10 KB cell slices.
+/// Keeps a bounded LRU cache of decoded cells so repeated search passes and alternatives reuse decoded topology.
 pub struct LazyRd5Provider {
     reader: std::sync::Arc<dyn Rd5SegmentReader>,
     segments: std::sync::RwLock<std::collections::HashMap<String, Option<Rd5SegmentMeta>>>,
     squares: std::sync::RwLock<std::collections::HashMap<(i32, i32), SquareIndexEntry>>,
     missing_segments: std::sync::RwLock<std::collections::HashSet<String>>,
+    cell_cache: std::sync::Mutex<CellLruCache>,
 }
 
 impl LazyRd5Provider {
     pub fn new(reader: std::sync::Arc<dyn Rd5SegmentReader>) -> Self {
+        Self::with_cell_cache_capacity(reader, DEFAULT_CELL_CACHE_CAPACITY)
+    }
+
+    /// Creates a lazy provider with a custom maximum number of cached decoded cells (`0` disables caching).
+    pub fn with_cell_cache_capacity(
+        reader: std::sync::Arc<dyn Rd5SegmentReader>,
+        max_cached_cells: usize,
+    ) -> Self {
         Self {
             reader,
             segments: std::sync::RwLock::new(std::collections::HashMap::new()),
             squares: std::sync::RwLock::new(std::collections::HashMap::new()),
             missing_segments: std::sync::RwLock::new(std::collections::HashSet::new()),
+            cell_cache: std::sync::Mutex::new(CellLruCache::new(max_cached_cells)),
         }
+    }
+
+    /// Returns the number of decoded `MicroCache` cells currently held in the provider LRU cache.
+    pub fn cached_cell_count(&self) -> usize {
+        self.cell_cache.lock().map(|cache| cache.len()).unwrap_or(0)
     }
 
     /// Computes the 5°×5° segment name (e.g. `"W5_N50"`) from degree indices `(lon_degree, lat_degree)`.
@@ -192,7 +364,7 @@ impl LazyRd5Provider {
         }
     }
 
-    /// Clears cached segment headers, square sub-indices, and missing segment records.
+    /// Clears cached segment headers, square sub-indices, decoded cells, and missing segment records.
     pub fn clear_cache(&self) {
         if let Ok(mut segs) = self.segments.write() {
             segs.clear();
@@ -202,6 +374,9 @@ impl LazyRd5Provider {
         }
         if let Ok(mut missing) = self.missing_segments.write() {
             missing.clear();
+        }
+        if let Ok(mut cells) = self.cell_cache.lock() {
+            cells.clear();
         }
     }
 
@@ -236,6 +411,9 @@ impl LazyRd5Provider {
         }
         if let Ok(mut missing) = self.missing_segments.write() {
             missing.insert(segment_name.to_string());
+        }
+        if let Ok(mut cells) = self.cell_cache.lock() {
+            cells.remove_segment(segment_name);
         }
     }
 
@@ -420,6 +598,24 @@ impl crate::graph::routing_graph::CellProvider for LazyRd5Provider {
         lon_idx: i32,
         lat_idx: i32,
     ) -> io::Result<Option<(DecodedMicroCache, u8)>> {
+        self.load_cell_shared(lon_degree, lat_degree, lon_idx, lat_idx)
+            .map(|opt| opt.map(|(mc, elev)| ((*mc).clone(), elev)))
+    }
+
+    fn load_cell_shared(
+        &self,
+        lon_degree: i32,
+        lat_degree: i32,
+        lon_idx: i32,
+        lat_idx: i32,
+    ) -> io::Result<Option<(std::sync::Arc<DecodedMicroCache>, u8)>> {
+        let cache_key = (lon_degree, lat_degree, lon_idx, lat_idx);
+        if let Ok(mut cells) = self.cell_cache.lock() {
+            if let Some(hit) = cells.get(cache_key) {
+                return Ok(Some(hit));
+            }
+        }
+
         let Some(sq) = self.get_or_load_square(lon_degree, lat_degree)? else {
             return Ok(None);
         };
@@ -461,6 +657,61 @@ impl crate::graph::routing_graph::CellProvider for LazyRd5Provider {
         if mc.nodes.is_empty() {
             return Ok(None);
         }
-        Ok(Some((mc, sq.elevation_type)))
+        let shared = std::sync::Arc::new(mc);
+        if let Ok(mut cells) = self.cell_cache.lock() {
+            cells.insert(
+                cache_key,
+                (std::sync::Arc::clone(&shared), sq.elevation_type),
+            );
+        }
+        Ok(Some((shared, sq.elevation_type)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CellLruCache, DecodedMicroCache};
+    use std::sync::Arc;
+
+    fn dummy_cell(lon_idx: i32, lat_idx: i32) -> (Arc<DecodedMicroCache>, u8) {
+        (
+            Arc::new(DecodedMicroCache {
+                lon_idx,
+                lat_idx,
+                nodes: Vec::new(),
+            }),
+            3,
+        )
+    }
+
+    #[test]
+    fn test_cell_lru_cache_eviction_and_segment_removal() {
+        let mut cache = CellLruCache::new(2);
+        let k1 = (180, 141, 14400, 11280); // E0_N50
+        let k2 = (180, 141, 14401, 11280); // E0_N50
+        let k3 = (179, 141, 14320, 11280); // W5_N50
+
+        cache.insert(k1, dummy_cell(14400, 11280));
+        cache.insert(k2, dummy_cell(14401, 11280));
+        assert_eq!(cache.len(), 2);
+
+        // Touch k1 so k2 becomes least-recently used
+        assert!(cache.get(k1).is_some());
+
+        // Inserting k3 must evict k2 and keep k1 and k3
+        cache.insert(k3, dummy_cell(14320, 11280));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(k2).is_none());
+        assert!(cache.get(k1).is_some());
+        assert!(cache.get(k3).is_some());
+
+        // Segment invalidation removes only E0_N50
+        cache.remove_segment("E0_N50");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(k1).is_none());
+        assert!(cache.get(k3).is_some());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
     }
 }
