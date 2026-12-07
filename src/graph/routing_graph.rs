@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use super::fast_map::{FastHashMap, FastHashSet};
 use super::matcher::{MatchedWaypoint, WaypointMatcher};
-use super::node::{make_node_id, OsmNode};
+use super::node::{make_node_id, unpack_node_id, OsmNode};
 use super::spatial;
 use crate::dsl::evaluator::ProfileEvaluator;
 use crate::dsl::lookups::LookupData;
@@ -24,6 +24,10 @@ use crate::rd5::micro_cache::{DecodedGeometryPoint, DecodedMicroCache, DecodedTu
 use crate::types::{BoundingBox, ElevationQuarterMeters, MicroDegrees, NodeId, Point2D, Point3D};
 
 pub const NO_DESC: u32 = u32::MAX;
+const NO_DESC_PACKED: u32 = 0x1FFF_FFFF;
+const WAY_IDX_MASK: u32 = (NO_DESC_PACKED << 1) | 1;
+const FLAG_DEAD_END: u32 = 1 << 30;
+const FLAG_HAS_TR: u32 = 1 << 31;
 
 /// Parameters for snapping a geographic coordinate to an accessible road edge in [`RoutingGraph`].
 #[derive(Debug, Clone, Copy)]
@@ -52,28 +56,144 @@ impl<'a> SnapRequest<'a> {
     }
 }
 
-/// Directed edge in the routing graph with polyline geometry and direct target slice links.
+/// Compact 40-byte directed edge in the routing graph.
+///
+/// Kept as a single struct rather than split hot/cold arrays: average OSM node out-degree is
+/// 2.46 edges (~98 bytes per node), so splitting into two separate arrays caused two DRAM and
+/// TLB misses per popped node and regressed search latency by 8% to 18%. Hot filter fields sit
+/// in the first 16 bytes, and target coordinates are unpacked directly from `target_id`.
 #[derive(Debug, Clone, Copy)]
 pub struct GraphEdge {
     pub target_id: NodeId,
-    pub target_lon: MicroDegrees,
-    pub target_lat: MicroDegrees,
-    pub desc_id: u32,
-    pub target_node_desc_id: u32,
     pub edge_idx: u32,
-    pub rev_edge_idx: u32,
+    /// Bit-packed way descriptor and target flags:
+    /// - bit 0: `is_reverse`
+    /// - bits 1..30: `desc_id` (`NO_DESC_PACKED` when absent)
+    /// - bit 30: `is_target_dead_end`
+    /// - bit 31: `has_target_tr`
+    pub way_flags: u32,
     pub target_edges_start: u32,
-    pub straight_dist: f32,
-    pub geom_start: u32,
-    pub geom_len: u16,
+    pub rev_edge_idx: u32,
+    pub target_node_desc_id: u32,
+    /// Start offset in `geometry_pool` when `geom_len > 0`, or rounded straight-line
+    /// distance in meters when `geom_len == 0` (`0` if unset).
+    pub geom_or_dist: u32,
     pub target_edges_count: u16,
+    pub geom_len: u16,
     pub target_selev: ElevationQuarterMeters,
-    pub is_reverse: bool,
-    pub has_target_tr: bool,
-    pub is_target_dead_end: bool,
 }
 
+const _: () = assert!(std::mem::size_of::<GraphEdge>() == 40);
+
 impl GraphEdge {
+    #[inline(always)]
+    fn pack_desc(desc_id: u32) -> u32 {
+        if desc_id == NO_DESC {
+            NO_DESC_PACKED
+        } else {
+            debug_assert!(desc_id < NO_DESC_PACKED, "way description id overflow");
+            desc_id
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        target_id: NodeId,
+        desc_id: u32,
+        is_reverse: bool,
+        has_target_tr: bool,
+        target_selev: ElevationQuarterMeters,
+        target_node_desc_id: u32,
+        geom_start: u32,
+        geom_len: u16,
+    ) -> Self {
+        let way_flags =
+            (Self::pack_desc(desc_id) << 1) | (is_reverse as u32) | ((has_target_tr as u32) << 31);
+        Self {
+            target_id,
+            edge_idx: 0,
+            way_flags,
+            target_edges_start: u32::MAX,
+            rev_edge_idx: u32::MAX,
+            target_node_desc_id,
+            geom_or_dist: if geom_len > 0 { geom_start } else { 0 },
+            target_edges_count: 0,
+            geom_len,
+            target_selev,
+        }
+    }
+
+    #[inline(always)]
+    pub fn target_pos(&self) -> Point2D {
+        unpack_node_id(self.target_id)
+    }
+
+    #[inline(always)]
+    pub fn target_lon(&self) -> MicroDegrees {
+        (self.target_id >> 32) as MicroDegrees
+    }
+
+    #[inline(always)]
+    pub fn target_lat(&self) -> MicroDegrees {
+        self.target_id as u32 as MicroDegrees
+    }
+
+    #[inline(always)]
+    pub fn is_reverse(&self) -> bool {
+        (self.way_flags & 1) != 0
+    }
+
+    #[inline(always)]
+    pub fn desc_id(&self) -> u32 {
+        let d = (self.way_flags >> 1) & NO_DESC_PACKED;
+        if d == NO_DESC_PACKED {
+            NO_DESC
+        } else {
+            d
+        }
+    }
+
+    /// Returns `(desc_id << 1) | is_reverse`, or `>= 0x3FFF_FFFE` when `desc_id == NO_DESC`.
+    #[inline(always)]
+    pub fn way_idx(&self) -> usize {
+        (self.way_flags & WAY_IDX_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub fn is_target_dead_end(&self) -> bool {
+        (self.way_flags & FLAG_DEAD_END) != 0
+    }
+
+    #[inline(always)]
+    pub fn has_target_tr(&self) -> bool {
+        (self.way_flags & FLAG_HAS_TR) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_desc_id(&mut self, desc_id: u32) {
+        self.way_flags =
+            (self.way_flags & !(NO_DESC_PACKED << 1)) | (Self::pack_desc(desc_id) << 1);
+    }
+
+    #[inline(always)]
+    pub fn set_target_dead_end(&mut self, dead_end: bool) {
+        if dead_end {
+            self.way_flags |= FLAG_DEAD_END;
+        } else {
+            self.way_flags &= !FLAG_DEAD_END;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_has_target_tr(&mut self, has_tr: bool) {
+        if has_tr {
+            self.way_flags |= FLAG_HAS_TR;
+        } else {
+            self.way_flags &= !FLAG_HAS_TR;
+        }
+    }
+
     /// Returns true if the edge has no intermediate geometry points.
     #[inline(always)]
     pub fn is_geometry_empty(&self) -> bool {
@@ -86,20 +206,31 @@ impl GraphEdge {
         if self.geom_len == 0 {
             &[]
         } else {
-            let start = self.geom_start as usize;
+            let start = self.geom_or_dist as usize;
             &graph.geometry_pool[start..start + self.geom_len as usize]
+        }
+    }
+
+    /// Returns precomputed rounded straight-line distance in meters, or `0.0` if curved or unset.
+    #[inline(always)]
+    pub fn straight_dist(&self) -> f64 {
+        if self.geom_len == 0 {
+            self.geom_or_dist as f64
+        } else {
+            0.0
         }
     }
 
     /// Returns the raw description bytes from the graph if present.
     #[inline]
     pub fn description<'a>(&self, graph: &'a RoutingGraph) -> Option<&'a [u8]> {
-        if self.desc_id == NO_DESC {
+        let desc_id = self.desc_id();
+        if desc_id == NO_DESC {
             None
         } else {
             graph
                 .descriptions
-                .get(self.desc_id as usize)
+                .get(desc_id as usize)
                 .map(|v| v.as_slice())
         }
     }
@@ -115,11 +246,12 @@ impl GraphEdge {
         t_elev: i16,
     ) {
         let geom = self.geometry(graph);
+        let t_pos = self.target_pos();
         pts.clear();
         pts.reserve(geom.len() + 2);
         pts.push(Point3D::new(s_lon, s_lat, s_elev));
 
-        if !self.is_reverse {
+        if !self.is_reverse() {
             let mut olon = s_lon;
             let mut olat = s_lat;
             let mut oelev = s_elev;
@@ -130,8 +262,8 @@ impl GraphEdge {
                 pts.push(Point3D::new(olon, olat, oelev));
             }
         } else {
-            let mut olon = self.target_lon;
-            let mut olat = self.target_lat;
+            let mut olon = t_pos.lon;
+            let mut olat = t_pos.lat;
             let mut oelev = t_elev;
             let start_rev = pts.len();
             for gp in geom {
@@ -143,7 +275,7 @@ impl GraphEdge {
             pts[start_rev..].reverse();
         }
 
-        pts.push(Point3D::new(self.target_lon, self.target_lat, t_elev));
+        pts.push(Point3D::new(t_pos.lon, t_pos.lat, t_elev));
     }
 
     /// Expands the full polyline of coordinates (source, intermediates, target)
@@ -159,6 +291,35 @@ impl GraphEdge {
         let mut pts = Vec::with_capacity(self.geom_len as usize + 2);
         self.fill_polyline(graph, &mut pts, s_lon, s_lat, s_elev, t_elev);
         pts
+    }
+}
+
+#[inline(always)]
+fn edges_match(existing: &GraphEdge, incoming: &GraphEdge) -> bool {
+    let e_desc = existing.desc_id();
+    let i_desc = incoming.desc_id();
+    existing.target_id == incoming.target_id
+        && existing.is_reverse() == incoming.is_reverse()
+        && (e_desc == i_desc || e_desc == NO_DESC || i_desc == NO_DESC)
+}
+
+#[inline(always)]
+fn merge_edge(existing: &mut GraphEdge, incoming: GraphEdge) {
+    if existing.geom_len == 0 && incoming.geom_len > 0 {
+        existing.geom_or_dist = incoming.geom_or_dist;
+        existing.geom_len = incoming.geom_len;
+    }
+    if existing.desc_id() == NO_DESC && incoming.desc_id() != NO_DESC {
+        existing.set_desc_id(incoming.desc_id());
+    }
+    if existing.target_selev == i16::MIN && incoming.target_selev != i16::MIN {
+        existing.target_selev = incoming.target_selev;
+    }
+    if existing.target_node_desc_id == NO_DESC && incoming.target_node_desc_id != NO_DESC {
+        existing.target_node_desc_id = incoming.target_node_desc_id;
+    }
+    if !existing.has_target_tr() && incoming.has_target_tr() {
+        existing.set_has_target_tr(true);
     }
 }
 
@@ -206,6 +367,8 @@ impl std::fmt::Debug for CellProviderHandle {
 #[derive(Debug, Default, Clone)]
 pub struct ProfileCostTable {
     pub way_costs: Vec<crate::dsl::evaluator::WayCostResult>,
+    /// Compact 1-byte blocked flag parallel to `way_costs` (`1` iff `costfactor > 9998.0`).
+    pub way_blocked: Vec<u8>,
     pub node_costs: Vec<crate::dsl::evaluator::NodeCostResult>,
 }
 
@@ -428,13 +591,8 @@ impl RoutingGraph {
             }
         }
         if geom_edges == 0 {
-            for e in self
-                .flat_edges
-                .iter_mut()
-                .chain(self.edges.values_mut().flatten())
-            {
-                e.geom_start = 0;
-            }
+            // Note: leave `geom_or_dist` untouched when `geom_len == 0` so precomputed
+            // straight-line distances survive compaction.
             self.geometry_pool.clear();
             self.geometry_pool.shrink_to_fit();
         } else {
@@ -444,16 +602,14 @@ impl RoutingGraph {
                 FastHashMap::with_capacity_and_hasher(geom_edges, Default::default());
             let mut relocate_geom = |e: &mut GraphEdge| {
                 if e.geom_len > 0 {
-                    let start = e.geom_start as usize;
-                    let key = ((e.geom_len as u64) << 32) | (e.geom_start as u64);
+                    let start = e.geom_or_dist as usize;
+                    let key = ((e.geom_len as u64) << 32) | (e.geom_or_dist as u64);
                     let new_start = *relocated_geom.entry(key).or_insert_with(|| {
                         let s = new_geom.len() as u32;
                         new_geom.extend_from_slice(&old_pool[start..start + e.geom_len as usize]);
                         s
                     });
-                    e.geom_start = new_start;
-                } else {
-                    e.geom_start = 0;
+                    e.geom_or_dist = new_start;
                 }
             };
             for e in &mut self.flat_edges {
@@ -565,6 +721,15 @@ impl RoutingGraph {
                     way_buf[0] = 2;
                     table.way_costs.push(ev.evaluate_way(&way_buf));
                 }
+            }
+
+            let prev_blocked = table.way_blocked.len();
+            if prev_blocked < table.way_costs.len() {
+                table.way_blocked.extend(
+                    table.way_costs[prev_blocked..]
+                        .iter()
+                        .map(|wc| u8::from(wc.costfactor > 9998.0)),
+                );
             }
         }
 
@@ -684,6 +849,7 @@ impl RoutingGraph {
                     id
                 } else {
                     let id = self.descriptions.len() as u32;
+                    assert!(id < NO_DESC_PACKED, "way description table overflow");
                     let v = d.to_vec();
                     self.desc_to_id.insert(v.clone(), id);
                     self.descriptions.push(v);
@@ -713,30 +879,8 @@ impl RoutingGraph {
     fn insert_or_update_edge(&mut self, s_id: u64, edge: GraphEdge) {
         if let Some(&(start, count)) = self.node_edge_offsets.get(&s_id) {
             let slice = &mut self.flat_edges[start as usize..(start as usize + count as usize)];
-            if let Some(existing) = slice.iter_mut().find(|e| {
-                e.target_id == edge.target_id
-                    && e.is_reverse == edge.is_reverse
-                    && (e.desc_id == edge.desc_id
-                        || e.desc_id == NO_DESC
-                        || edge.desc_id == NO_DESC)
-            }) {
-                if existing.geom_len == 0 && edge.geom_len > 0 {
-                    existing.geom_start = edge.geom_start;
-                    existing.geom_len = edge.geom_len;
-                    existing.straight_dist = 0.0;
-                }
-                if existing.desc_id == NO_DESC && edge.desc_id != NO_DESC {
-                    existing.desc_id = edge.desc_id;
-                }
-                if existing.target_selev == i16::MIN && edge.target_selev != i16::MIN {
-                    existing.target_selev = edge.target_selev;
-                }
-                if existing.target_node_desc_id == NO_DESC && edge.target_node_desc_id != NO_DESC {
-                    existing.target_node_desc_id = edge.target_node_desc_id;
-                }
-                if !existing.has_target_tr && edge.has_target_tr {
-                    existing.has_target_tr = true;
-                }
+            if let Some(existing) = slice.iter_mut().find(|e| edges_match(e, &edge)) {
+                merge_edge(existing, edge);
             }
             return;
         }
@@ -744,27 +888,8 @@ impl RoutingGraph {
             .edges
             .entry(s_id)
             .or_insert_with(|| Vec::with_capacity(2));
-        if let Some(existing) = edge_list.iter_mut().find(|e| {
-            e.target_id == edge.target_id
-                && e.is_reverse == edge.is_reverse
-                && (e.desc_id == edge.desc_id || e.desc_id == NO_DESC || edge.desc_id == NO_DESC)
-        }) {
-            if existing.geom_len == 0 && edge.geom_len > 0 {
-                existing.geom_start = edge.geom_start;
-                existing.geom_len = edge.geom_len;
-            }
-            if existing.desc_id == NO_DESC && edge.desc_id != NO_DESC {
-                existing.desc_id = edge.desc_id;
-            }
-            if existing.target_selev == i16::MIN && edge.target_selev != i16::MIN {
-                existing.target_selev = edge.target_selev;
-            }
-            if existing.target_node_desc_id == NO_DESC && edge.target_node_desc_id != NO_DESC {
-                existing.target_node_desc_id = edge.target_node_desc_id;
-            }
-            if !existing.has_target_tr && edge.has_target_tr {
-                existing.has_target_tr = true;
-            }
+        if let Some(existing) = edge_list.iter_mut().find(|e| edges_match(e, &edge)) {
+            merge_edge(existing, edge);
         } else {
             edge_list.push(edge);
         }
@@ -831,44 +956,28 @@ impl RoutingGraph {
                     (start, len as u16)
                 };
 
-                let edge_fwd = GraphEdge {
-                    target_id: t_id,
-                    target_lon: link.target_lon,
-                    target_lat: link.target_lat,
-                    is_reverse: link.is_reverse,
-                    target_selev: t_selev,
-                    has_target_tr: t_has_tr,
-                    is_target_dead_end: false,
-                    target_edges_start: u32::MAX,
-                    target_edges_count: 0,
+                let edge_fwd = GraphEdge::new(
+                    t_id,
                     desc_id,
-                    target_node_desc_id: t_node_desc_id,
-                    edge_idx: 0,
-                    rev_edge_idx: u32::MAX,
-                    straight_dist: 0.0,
+                    link.is_reverse,
+                    t_has_tr,
+                    t_selev,
+                    t_node_desc_id,
                     geom_start,
                     geom_len,
-                };
+                );
                 self.insert_or_update_edge(s_id, edge_fwd);
 
-                let edge_rev = GraphEdge {
-                    target_id: s_id,
-                    target_lon: s_lon,
-                    target_lat: s_lat,
-                    is_reverse: !link.is_reverse,
-                    target_selev: s_elev,
-                    has_target_tr: s_has_tr,
-                    is_target_dead_end: false,
-                    target_edges_start: u32::MAX,
-                    target_edges_count: 0,
+                let edge_rev = GraphEdge::new(
+                    s_id,
                     desc_id,
-                    target_node_desc_id: s_node_desc_id,
-                    edge_idx: 0,
-                    rev_edge_idx: u32::MAX,
-                    straight_dist: 0.0,
+                    !link.is_reverse,
+                    s_has_tr,
+                    s_elev,
+                    s_node_desc_id,
                     geom_start,
                     geom_len,
-                };
+                );
                 self.insert_or_update_edge(t_id, edge_rev);
             }
         }
@@ -1011,8 +1120,9 @@ impl RoutingGraph {
                 if let Some(nodes) = self.spatial_grid.get(&(cx, cy)) {
                     for &s_id in nodes {
                         for e in self.get_edges(s_id) {
-                            if e.is_reverse && e.is_geometry_empty() {
-                                target_coords.push((e.target_lon, e.target_lat));
+                            if e.is_reverse() && e.is_geometry_empty() {
+                                let t_pos = e.target_pos();
+                                target_coords.push((t_pos.lon, t_pos.lat));
                             }
                         }
                     }
@@ -1058,12 +1168,20 @@ impl RoutingGraph {
         if let Some(edges) = self.edges.get(&s_id) {
             if edges.len() <= stack_coords.len() {
                 for (i, e) in edges.iter().enumerate() {
-                    stack_coords[i] = (e.target_lon, e.target_lat);
+                    let t_pos = e.target_pos();
+                    stack_coords[i] = (t_pos.lon, t_pos.lat);
                 }
                 stack_len = edges.len();
             } else {
-                overflow_coords =
-                    Some(edges.iter().map(|e| (e.target_lon, e.target_lat)).collect());
+                overflow_coords = Some(
+                    edges
+                        .iter()
+                        .map(|e| {
+                            let t_pos = e.target_pos();
+                            (t_pos.lon, t_pos.lat)
+                        })
+                        .collect(),
+                );
             }
         }
 
@@ -1101,33 +1219,32 @@ impl RoutingGraph {
         for (e_i, mut edge) in edges.into_iter().enumerate() {
             let edge_idx = base_edge_idx + e_i as u32;
             edge.edge_idx = edge_idx;
-            if let Some(target_node) = self.nodes.get(&edge.target_id) {
+            let target_id = edge.target_id;
+            let target_pos = edge.target_pos();
+            if let Some(target_node) = self.nodes.get(&target_id) {
                 if edge.target_selev == i16::MIN && target_node.selev != i16::MIN {
                     edge.target_selev = target_node.selev;
                 }
                 edge.target_node_desc_id = target_node.node_desc_id;
-                edge.has_target_tr = target_node.has_tr;
+                edge.set_has_target_tr(target_node.has_tr);
             }
             if edge.is_geometry_empty() {
-                edge.straight_dist =
-                    spatial::distance(s_pos, Point2D::new(edge.target_lon, edge.target_lat))
-                        .round()
-                        .max(1.0) as f32;
+                edge.geom_or_dist = spatial::distance(s_pos, target_pos).round().max(1.0) as u32;
             }
-            let is_self_loop = edge.target_id == s_id;
+            let is_self_loop = target_id == s_id;
             if is_self_loop {
                 has_self_loop = true;
             }
             let target_cell_checked =
-                self.is_cell_checked_at_microdeg(edge.target_lon, edge.target_lat);
+                self.is_cell_checked_at_microdeg(target_pos.lon, target_pos.lat);
             let t_offset = if is_self_loop {
                 None
             } else {
-                self.node_edge_offsets.get(&edge.target_id).copied()
+                self.node_edge_offsets.get(&target_id).copied()
             };
             let is_dead = if is_self_loop || !target_cell_checked {
                 false
-            } else if let Some(&parent) = self.dead_end_parents.get(&edge.target_id) {
+            } else if let Some(&parent) = self.dead_end_parents.get(&target_id) {
                 parent == s_id
             } else if let Some((t_start, t_count)) = t_offset {
                 if t_count == 0 {
@@ -1137,26 +1254,28 @@ impl RoutingGraph {
                         &self.flat_edges[t_start as usize..(t_start as usize + t_count as usize)];
                     let only_s = t_slice.iter().all(|te| te.target_id == s_id);
                     if only_s {
-                        self.dead_end_parents.insert(edge.target_id, s_id);
+                        self.dead_end_parents.insert(target_id, s_id);
                     }
                     only_s
                 }
-            } else if let Some(t_edges) = self.edges.get(&edge.target_id) {
+            } else if let Some(t_edges) = self.edges.get(&target_id) {
                 let only_s = !t_edges.is_empty() && t_edges.iter().all(|te| te.target_id == s_id);
                 if only_s {
-                    self.dead_end_parents.insert(edge.target_id, s_id);
+                    self.dead_end_parents.insert(target_id, s_id);
                 }
                 only_s
             } else {
-                !self.nodes.contains_key(&edge.target_id)
+                !self.nodes.contains_key(&target_id)
             };
-            edge.is_target_dead_end = is_dead;
+            edge.set_target_dead_end(is_dead);
 
             if let Some((t_start, t_count)) = t_offset {
                 edge.target_edges_start = t_start;
                 edge.target_edges_count = t_count;
                 let t_start_idx = t_start as usize;
                 let t_end = t_start_idx + t_count as usize;
+                let desc_id = edge.desc_id();
+                let is_rev = edge.is_reverse();
                 let mut exact_rev: Option<usize> = None;
                 let mut fallback_rev: Option<usize> = None;
                 for (offset, rev_edge) in self.flat_edges[t_start_idx..t_end].iter_mut().enumerate()
@@ -1164,22 +1283,15 @@ impl RoutingGraph {
                     if rev_edge.target_id == s_id {
                         rev_edge.target_edges_start = start;
                         rev_edge.target_edges_count = count;
-                        if rev_edge.desc_id == edge.desc_id
-                            && rev_edge.is_reverse != edge.is_reverse
+                        if exact_rev.is_none()
+                            && rev_edge.desc_id() == desc_id
+                            && rev_edge.is_reverse() != is_rev
                             && rev_edge.rev_edge_idx == u32::MAX
                         {
                             exact_rev = Some(t_start_idx + offset);
-                            break;
                         } else if fallback_rev.is_none() {
                             fallback_rev = Some(t_start_idx + offset);
                         }
-                    }
-                }
-                // Ensure remaining parallel reverse edges also get target_edges_start/count updated
-                for rev_edge in &mut self.flat_edges[t_start_idx..t_end] {
-                    if rev_edge.target_id == s_id {
-                        rev_edge.target_edges_start = start;
-                        rev_edge.target_edges_count = count;
                     }
                 }
                 if let Some(rev_idx) = exact_rev.or(fallback_rev) {
@@ -1205,8 +1317,8 @@ impl RoutingGraph {
                     continue;
                 }
                 let edge_idx = self.flat_edges[i].edge_idx;
-                let desc_id = self.flat_edges[i].desc_id;
-                let is_rev = self.flat_edges[i].is_reverse;
+                let desc_id = self.flat_edges[i].desc_id();
+                let is_rev = self.flat_edges[i].is_reverse();
                 let mut exact_rev: Option<usize> = None;
                 let mut fallback_rev: Option<usize> = None;
                 for (offset, cand) in self.flat_edges[s_idx..e_idx].iter().enumerate() {
@@ -1214,8 +1326,8 @@ impl RoutingGraph {
                     if j == i || cand.target_id != s_id {
                         continue;
                     }
-                    if cand.desc_id == desc_id
-                        && cand.is_reverse != is_rev
+                    if cand.desc_id() == desc_id
+                        && cand.is_reverse() != is_rev
                         && cand.rev_edge_idx == u32::MAX
                     {
                         exact_rev = Some(j);
@@ -1334,14 +1446,11 @@ impl RoutingGraph {
                 let Some(desc_bytes) = e.description(self) else {
                     continue;
                 };
-                lookups
-                    .way
-                    .decode_into(way_lookup_buf, e.is_reverse, desc_bytes);
+                let is_rev = e.is_reverse();
+                lookups.way.decode_into(way_lookup_buf, is_rev, desc_bytes);
                 let mut passable = evaluator.evaluate_way(way_lookup_buf).costfactor < 9999.0;
                 if !passable {
-                    lookups
-                        .way
-                        .decode_into(way_lookup_buf, !e.is_reverse, desc_bytes);
+                    lookups.way.decode_into(way_lookup_buf, !is_rev, desc_bytes);
                     passable = evaluator.evaluate_way(way_lookup_buf).costfactor < 9999.0;
                 }
                 if passable {
@@ -1439,10 +1548,11 @@ impl RoutingGraph {
             }
 
             for edge in edge_vec {
-                let edge_min_lon = s_ilon.min(edge.target_lon);
-                let edge_max_lon = s_ilon.max(edge.target_lon);
-                let edge_min_lat = s_ilat.min(edge.target_lat);
-                let edge_max_lat = s_ilat.max(edge.target_lat);
+                let t_pos = edge.target_pos();
+                let edge_min_lon = s_ilon.min(t_pos.lon);
+                let edge_max_lon = s_ilon.max(t_pos.lon);
+                let edge_min_lat = s_ilat.min(t_pos.lat);
+                let edge_max_lat = s_ilat.max(t_pos.lat);
 
                 let margin = if edge.is_geometry_empty() { 0 } else { 10000 };
                 if edge_max_lon + margin < min_lon
@@ -1510,7 +1620,7 @@ impl RoutingGraph {
                         p1.to_2d(),
                         p2.to_2d(),
                         Point2D::new(source_node.ilon, source_node.ilat),
-                        Point2D::new(edge.target_lon, edge.target_lat),
+                        t_pos,
                     ) {
                         continue;
                     }
@@ -1518,7 +1628,7 @@ impl RoutingGraph {
                     let valid = *edge_valid.get_or_insert_with(|| {
                         lookups
                             .way
-                            .decode_into(&mut way_lookup_buf, edge.is_reverse, desc_bytes);
+                            .decode_into(&mut way_lookup_buf, edge.is_reverse(), desc_bytes);
                         if is_from && !evaluator.profile.check_start_way_decoded(&way_lookup_buf) {
                             return false;
                         }
@@ -1621,38 +1731,37 @@ impl RoutingGraph {
             FastHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
 
         for (&s_id, edges) in self.edges.iter_mut() {
-            let s_pos = super::node::unpack_node_id(s_id);
+            let s_pos = unpack_node_id(s_id);
             let start = flat_edges.len() as u32;
             let count = edges.len() as u16;
             node_edge_offsets.insert(s_id, (start, count));
 
             for (e_i, edge) in edges.iter_mut().enumerate() {
                 edge.edge_idx = start + e_i as u32;
-                if let Some(target_node) = self.nodes.get(&edge.target_id) {
+                let target_id = edge.target_id;
+                if let Some(target_node) = self.nodes.get(&target_id) {
                     if edge.target_selev == i16::MIN && target_node.selev != i16::MIN {
                         edge.target_selev = target_node.selev;
                     }
                     edge.target_node_desc_id = target_node.node_desc_id;
-                    edge.has_target_tr = target_node.has_tr;
+                    edge.set_has_target_tr(target_node.has_tr);
                 }
                 if edge.is_geometry_empty() {
-                    edge.straight_dist =
-                        spatial::distance(s_pos, Point2D::new(edge.target_lon, edge.target_lat))
-                            .round()
-                            .max(1.0) as f32;
+                    edge.geom_or_dist =
+                        spatial::distance(s_pos, edge.target_pos()).round().max(1.0) as u32;
                 }
-                let is_dead = match dead_end_parents.get(&edge.target_id) {
+                let is_dead = match dead_end_parents.get(&target_id) {
                     Some(&parent) => parent == s_id,
-                    None => !self.nodes.contains_key(&edge.target_id),
+                    None => !self.nodes.contains_key(&target_id),
                 };
-                edge.is_target_dead_end = is_dead;
+                edge.set_target_dead_end(is_dead);
             }
             flat_edges.append(edges);
         }
 
         self.spatial_grid.clear();
         for &s_id in node_edge_offsets.keys() {
-            let pos = super::node::unpack_node_id(s_id);
+            let pos = unpack_node_id(s_id);
             let cell = (
                 pos.lon.div_euclid(GRID_CELL_SIZE),
                 pos.lat.div_euclid(GRID_CELL_SIZE),
@@ -1667,8 +1776,8 @@ impl RoutingGraph {
             let s_end = s_start as usize + s_count as usize;
             for i in (s_start as usize)..s_end {
                 let target_id = flat_edges[i].target_id;
-                let desc_id = flat_edges[i].desc_id;
-                let is_rev = flat_edges[i].is_reverse;
+                let desc_id = flat_edges[i].desc_id();
+                let is_rev = flat_edges[i].is_reverse();
                 if let Some(&(t_start, t_count)) = node_edge_offsets.get(&target_id) {
                     flat_edges[i].target_edges_start = t_start;
                     flat_edges[i].target_edges_count = t_count;
@@ -1681,7 +1790,7 @@ impl RoutingGraph {
                         .skip(t_start as usize)
                     {
                         if rev_edge.target_id == source_id {
-                            if rev_edge.desc_id == desc_id && rev_edge.is_reverse != is_rev {
+                            if rev_edge.desc_id() == desc_id && rev_edge.is_reverse() != is_rev {
                                 matched_rev = rev_idx as u32;
                                 break;
                             } else if matched_rev == u32::MAX {

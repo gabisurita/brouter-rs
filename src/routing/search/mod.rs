@@ -633,7 +633,7 @@ impl AStarRouter {
                             continue;
                         }
                         let p_cand = if e.is_geometry_empty() {
-                            Point2D::new(e.target_lon, e.target_lat)
+                            e.target_pos()
                         } else {
                             e.fill_polyline(
                                 graph,
@@ -646,13 +646,15 @@ impl AStarRouter {
                             if tmp_poly.len() >= 2 {
                                 tmp_poly[1].to_2d()
                             } else {
-                                Point2D::new(e.target_lon, e.target_lat)
+                                e.target_pos()
                             }
                         };
                         if p_cand == p0 || p_cand == p2 {
                             continue;
                         }
-                        if let Some(wc) = get_way_cost(&costs.way_costs, e.desc_id, e.is_reverse) {
+                        if let Some(wc) =
+                            get_way_cost(&costs.way_costs, e.desc_id(), e.is_reverse())
+                        {
                             if wc.priorityclassifier > 0
                                 || wc.costfactor < 9999.0
                                 || (wc.classifiermask & 1) != 0
@@ -1345,8 +1347,8 @@ mod tests {
         });
 
         state
-            .get_or_create_edge_state(b_to_x_edge_idx)
-            .push(CandidateState::new(500, 0, 0));
+            .edge_table
+            .push_raw(b_to_x_edge_idx, CandidateState::new(500, 0, 0));
         let x_slice = ctx.graph.get_node_edge_slice(x_id);
         let x_idx = state.node_pool.alloc(SearchNode {
             node_id: x_id,
@@ -1387,8 +1389,8 @@ mod tests {
             "Dead pocket open-set entry must be pruned"
         );
         assert!(
-            !state.edge_heads.contains_key(&b_to_x_edge_idx),
-            "Closed/pruned edge must be removed from edge_heads"
+            !state.edge_table.has_open_state(b_to_x_edge_idx),
+            "Closed/pruned edge must be removed from edge_table"
         );
 
         state.run_search(&mut ctx).unwrap();

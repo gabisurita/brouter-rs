@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::polyline::{process_polyline, process_straight_edge};
+use super::polyline::{process_polyline, SearchEdgeCtx};
 use super::{
     get_node_cost, get_way_cost, AStarRouter, CostCuttingGuide, EdgeContext, GraphRef, PassConfigs,
     RoutingConfigs, SearchLimits, SearchPassParams,
@@ -27,7 +27,7 @@ use crate::routing::slicing::{
     slice_between_crosspoints, slice_from_crosspoint, slice_to_crosspoint,
 };
 use crate::routing::state::{
-    CandidateState, EdgeState, FastHashMap, HeapItem, HistoryStep, NodePool, QuadHeap, SearchNode,
+    CandidateState, EdgeTable, FastHashMap, HeapItem, HistoryStep, NodePool, QuadHeap, SearchNode,
     SearchTrack, TrackStep,
 };
 use crate::types::{NodeId, Point2D, Point3D};
@@ -167,10 +167,7 @@ pub(super) struct SearchPassState<'a> {
     pub(super) evaluator: ProfileEvaluator<'a>,
     pub(super) open_set: QuadHeap,
     pub(super) node_pool: NodePool,
-    pub(super) edge_heads: FastHashMap<u32, u32>,
-    pub(super) closed_edges: Vec<u64>,
-    pub(super) edge_states_pool: Vec<EdgeState>,
-    pub(super) edge_states_free: Vec<u32>,
+    pub(super) edge_table: EdgeTable,
     pub(super) history: Vec<HistoryStep>,
     pub(super) history_free: Vec<u32>,
     pub(super) next_history_gc: usize,
@@ -189,6 +186,15 @@ pub(super) struct SearchPassState<'a> {
     pub(super) last_gc_cells: usize,
 }
 
+// Keep history GC aggressive on wasm32 where linear memory is tightly bounded.
+#[cfg(target_arch = "wasm32")]
+const HISTORY_GC_MIN_THRESHOLD: usize = 65_536;
+
+// On native desktop/server targets, HistoryStep is 32 bytes; a 4M-step threshold (~128 MiB)
+// avoids repeated full mark-and-sweep passes on long routes while still bounding extreme searches.
+#[cfg(not(target_arch = "wasm32"))]
+const HISTORY_GC_MIN_THRESHOLD: usize = 4_194_304;
+
 impl<'a> SearchPassState<'a> {
     pub(super) fn new(
         ctx: &SearchPassContext<'a, '_, '_>,
@@ -197,22 +203,15 @@ impl<'a> SearchPassState<'a> {
         total_edges: usize,
     ) -> Self {
         let heap_cap = limits.heap_cap;
-        let num_edge_words = total_edges.div_ceil(64);
         let init_history_cap = heap_cap.clamp(4_096, 65_536);
         Self {
             evaluator: ProfileEvaluator::new(profile, &ctx.lookups.way, &ctx.lookups.node),
             open_set: QuadHeap::with_capacity(heap_cap),
             node_pool: NodePool::with_capacity(heap_cap),
-            edge_heads: FastHashMap::with_capacity_and_hasher(
-                heap_cap.min(32_768),
-                Default::default(),
-            ),
-            closed_edges: vec![0u64; num_edge_words],
-            edge_states_pool: Vec::with_capacity(heap_cap.min(65_536)),
-            edge_states_free: Vec::with_capacity(heap_cap.min(16_384)),
+            edge_table: EdgeTable::new(total_edges, heap_cap),
             history: Vec::with_capacity(init_history_cap),
             history_free: Vec::new(),
-            next_history_gc: 65_536,
+            next_history_gc: HISTORY_GC_MIN_THRESHOLD,
             sliced_map: FastHashMap::default(),
             poly_buf: Vec::with_capacity(64),
             node_lookup_buf: vec![0i32; ctx.lookups.node.names.len()],
@@ -263,6 +262,7 @@ impl<'a> SearchPassState<'a> {
         if len == 0 {
             return Vec::new();
         }
+        let history = &self.history;
         let mut marked = vec![0u64; len.div_ceil(64)];
         let mut mark_chain = |mut idx: u32| {
             while idx != u32::MAX {
@@ -273,7 +273,7 @@ impl<'a> SearchPassState<'a> {
                     break;
                 }
                 marked[w] |= b;
-                idx = self.history[i].prev_idx;
+                idx = history[i].prev_idx;
             }
         };
 
@@ -285,16 +285,14 @@ impl<'a> SearchPassState<'a> {
         }
         for item in self.open_set.as_slice() {
             let sn = self.node_pool.get(item.node_idx);
-            if sn.edge_idx != u32::MAX && self.is_edge_closed(sn.edge_idx) {
+            if sn.edge_idx != u32::MAX && self.edge_table.is_closed(sn.edge_idx) {
                 continue;
             }
             mark_chain(sn.history_idx);
             if sn.edge_idx != u32::MAX {
-                if let Some(es) = self.get_edge_state(sn.edge_idx) {
-                    for cand in es.candidates() {
-                        mark_chain(cand.history_idx);
-                    }
-                }
+                self.edge_table.for_each_candidate(sn.edge_idx, |cand| {
+                    mark_chain(cand.history_idx);
+                });
             }
         }
 
@@ -305,59 +303,21 @@ impl<'a> SearchPassState<'a> {
             }
         }
         self.next_history_gc = if self.history_free.len() < len / 4 {
-            (len * 2).max(65_536)
+            (len * 2).max(HISTORY_GC_MIN_THRESHOLD)
         } else {
-            len.max(65_536)
+            len.max(HISTORY_GC_MIN_THRESHOLD)
         };
         marked
     }
 
     #[inline(always)]
     pub(super) fn is_edge_closed(&self, edge_idx: u32) -> bool {
-        let idx = edge_idx as usize;
-        let word = idx >> 6;
-        word < self.closed_edges.len() && (self.closed_edges[word] & (1u64 << (idx & 63))) != 0
+        self.edge_table.is_closed(edge_idx)
     }
 
     #[inline(always)]
     pub(super) fn mark_edge_closed(&mut self, edge_idx: u32) {
-        let idx = edge_idx as usize;
-        let word = idx >> 6;
-        if word >= self.closed_edges.len() {
-            self.closed_edges.resize(word + 1, 0u64);
-        }
-        self.closed_edges[word] |= 1u64 << (idx & 63);
-        if let Some(entry_idx) = self.edge_heads.remove(&edge_idx) {
-            self.edge_states_free.push(entry_idx);
-        }
-    }
-
-    #[inline(always)]
-    fn get_edge_state(&self, edge_idx: u32) -> Option<&EdgeState> {
-        self.edge_heads
-            .get(&edge_idx)
-            .map(|&entry_idx| &self.edge_states_pool[entry_idx as usize])
-    }
-
-    #[inline(always)]
-    fn has_edge_state(&self, edge_idx: u32) -> bool {
-        self.edge_heads.contains_key(&edge_idx)
-    }
-
-    #[inline(always)]
-    pub(super) fn get_or_create_edge_state(&mut self, edge_idx: u32) -> &mut EdgeState {
-        if let Some(&entry_idx) = self.edge_heads.get(&edge_idx) {
-            &mut self.edge_states_pool[entry_idx as usize]
-        } else if let Some(reused_idx) = self.edge_states_free.pop() {
-            self.edge_states_pool[reused_idx as usize] = EdgeState::default();
-            self.edge_heads.insert(edge_idx, reused_idx);
-            &mut self.edge_states_pool[reused_idx as usize]
-        } else {
-            let new_idx = self.edge_states_pool.len() as u32;
-            self.edge_states_pool.push(EdgeState::default());
-            self.edge_heads.insert(edge_idx, new_idx);
-            &mut self.edge_states_pool[new_idx as usize]
-        }
+        self.edge_table.mark_closed(edge_idx);
     }
 
     /// Seeds the search open set from start waypoint projections and checks same-segment shortcuts.
@@ -375,7 +335,7 @@ impl<'a> SearchPassState<'a> {
                 for (edge_idx, edge) in edges.iter().enumerate() {
                     if edge.target_id == t_id {
                         let Some(way_cost) =
-                            get_way_cost(&ctx.costs.way_costs, edge.desc_id, edge.is_reverse)
+                            get_way_cost(&ctx.costs.way_costs, edge.desc_id(), edge.is_reverse())
                         else {
                             continue;
                         };
@@ -581,7 +541,7 @@ impl<'a> SearchPassState<'a> {
                 for (edge_idx, edge) in edges.iter().enumerate() {
                     if edge.target_id == t_id {
                         let Some(way_cost) =
-                            get_way_cost(&ctx.costs.way_costs, edge.desc_id, edge.is_reverse)
+                            get_way_cost(&ctx.costs.way_costs, edge.desc_id(), edge.is_reverse())
                         else {
                             continue;
                         };
@@ -675,7 +635,7 @@ impl<'a> SearchPassState<'a> {
                                             if let Some(desc_bytes) = edge.description(ctx.graph) {
                                                 ctx.lookups.way.decode_into(
                                                     &mut self.way_lookup_buf,
-                                                    edge.is_reverse,
+                                                    edge.is_reverse(),
                                                     desc_bytes,
                                                 );
                                                 self.evaluator.evaluate_way(&self.way_lookup_buf);
@@ -752,7 +712,7 @@ impl<'a> SearchPassState<'a> {
                                 last_classifier: way_cost.initialclassifier,
                                 in_destination,
                                 can_leave_destination: in_destination,
-                                has_tr: edge.has_target_tr,
+                                has_tr: edge.has_target_tr(),
                                 edge_idx: u32::MAX,
                                 rev_edge_idx: u32::MAX,
                                 out_edges_start,
@@ -866,11 +826,7 @@ impl<'a> SearchPassState<'a> {
             }
         }
         if graph_mut.total_edges > prev_edges {
-            let new_total = graph_mut.total_edges;
-            let num_words = new_total.div_ceil(64);
-            if self.closed_edges.len() < num_words {
-                self.closed_edges.resize(num_words, 0u64);
-            }
+            self.edge_table.ensure_len(graph_mut.total_edges);
         }
         if graph_mut.descriptions.len() > prev_descs
             || graph_mut.node_descriptions.len() > prev_node_descs
@@ -943,43 +899,26 @@ impl<'a> SearchPassState<'a> {
             }
 
             cands_buf.clear();
-            if curr.edge_idx != u32::MAX {
-                if self.is_edge_closed(curr.edge_idx) {
-                    continue;
-                }
-                if let Some(edge_entry) = self.get_edge_state(curr.edge_idx) {
-                    let mut dominated = false;
-                    let curr_cand =
-                        CandidateState::new(curr.cost, curr.path_state.ehbd, curr.path_state.ehbu);
-                    for cand in edge_entry.candidates() {
-                        if cand.cost < curr.cost
-                            && curr_cand.is_definitely_worse_than(cand, curr.down_div, curr.up_div)
-                        {
-                            dominated = true;
-                            break;
-                        }
-                    }
-                    if dominated {
-                        continue;
-                    }
-                    if ctx.car_kinematic.is_none() && edge_entry.candidates().len() > 1 {
-                        cands_buf.extend_from_slice(edge_entry.candidates());
-                    }
-                }
-                self.mark_edge_closed(curr.edge_idx);
+            if curr.edge_idx != u32::MAX
+                && !self.edge_table.pop_check_and_close(
+                    curr.edge_idx,
+                    curr.cost,
+                    curr.path_state.ehbd,
+                    curr.path_state.ehbu,
+                    curr.down_div,
+                    curr.up_div,
+                    ctx.car_kinematic.is_none(),
+                    &mut cands_buf,
+                )
+            {
+                continue;
             }
 
             self.ensure_node_ready(ctx, &mut curr);
 
-            if curr.edge_idx != u32::MAX {
+            if curr.edge_idx != u32::MAX && !ctx.consider_tr && curr.rev_edge_idx != u32::MAX {
                 // Bidirectional counterlink closure: if counterlink has no path yet and no turn restrictions, close it
-                if !ctx.consider_tr
-                    && curr.rev_edge_idx != u32::MAX
-                    && !self.is_edge_closed(curr.rev_edge_idx)
-                    && !self.has_edge_state(curr.rev_edge_idx)
-                {
-                    self.mark_edge_closed(curr.rev_edge_idx);
-                }
+                self.edge_table.close_if_untouched(curr.rev_edge_idx);
             }
 
             // Pop cost-cutting with elevation correction
@@ -1061,9 +1000,11 @@ impl<'a> SearchPassState<'a> {
                     if e.target_id == curr.from_node_id {
                         continue;
                     }
-                    if let Some(wc) = get_way_cost(&ctx.costs.way_costs, e.desc_id, e.is_reverse) {
+                    if let Some(wc) =
+                        get_way_cost(&ctx.costs.way_costs, e.desc_id(), e.is_reverse())
+                    {
                         let p2 = if e.is_geometry_empty() {
-                            Point2D::new(e.target_lon, e.target_lat)
+                            e.target_pos()
                         } else {
                             e.fill_polyline(
                                 ctx.graph,
@@ -1076,7 +1017,7 @@ impl<'a> SearchPassState<'a> {
                             if self.poly_buf.len() >= 2 {
                                 self.poly_buf[1].to_2d()
                             } else {
-                                Point2D::new(e.target_lon, e.target_lat)
+                                e.target_pos()
                             }
                         };
                         let (ang, _) = calc_angle(p0, p1, p2);
@@ -1089,7 +1030,33 @@ impl<'a> SearchPassState<'a> {
                 }
             }
 
+            let way_blocked = ctx.costs.way_blocked.as_slice();
             for (edge_idx, edge) in edges.iter().enumerate() {
+                // 1. Prevent immediate backtrack / U-turn
+                if curr.from_node_id != 0 && edge.target_id == curr.from_node_id {
+                    continue;
+                }
+
+                // 2. Fast-skip dead-end neighbors that cannot reach the destination
+                if edge.is_target_dead_end()
+                    && edge.target_id != ctx.target_id1
+                    && edge.target_id != ctx.target_id2
+                    && !ctx.protected_nodes.contains(&edge.target_id)
+                {
+                    continue;
+                }
+
+                // 3. Fast-skip closed edges using L2-resident 2-bit flag table
+                if self.edge_table.is_closed(edge.edge_idx) {
+                    continue;
+                }
+
+                // 4. Fast-skip absent/blocked ways using 1-byte table before touching WayCostResult
+                let way_idx = edge.way_idx();
+                if way_idx >= way_blocked.len() || way_blocked[way_idx] != 0 {
+                    continue;
+                }
+
                 self.relax_edge(
                     ctx,
                     &curr,
@@ -1097,6 +1064,7 @@ impl<'a> SearchPassState<'a> {
                     &pre_paths_buf,
                     edge_idx,
                     edge,
+                    way_idx,
                     curr_trs,
                     crossing_class,
                 );
@@ -1116,36 +1084,11 @@ impl<'a> SearchPassState<'a> {
         pre_paths: &[KinematicPrePath],
         edge_idx: usize,
         edge: &GraphEdge,
+        way_idx: usize,
         curr_trs: &[DecodedTurnRestriction],
         crossing_class: Option<u8>,
     ) {
-        // Prevent immediate backtrack / U-turn
-        if curr.from_node_id != 0 && edge.target_id == curr.from_node_id {
-            return;
-        }
-
-        // Fast-skip dead-end neighbors that cannot reach the destination
-        if edge.is_target_dead_end
-            && edge.target_id != ctx.target_id1
-            && edge.target_id != ctx.target_id2
-            && !ctx.protected_nodes.contains(&edge.target_id)
-        {
-            return;
-        }
-
-        // Fast-skip edges that have already been closed
-        if self.is_edge_closed(edge.edge_idx) {
-            return;
-        }
-
-        let Some(way_cost) = get_way_cost(&ctx.costs.way_costs, edge.desc_id, edge.is_reverse)
-        else {
-            return;
-        };
-
-        if way_cost.costfactor > 9998.0 {
-            return; // forbidden way
-        }
+        let way_cost = &ctx.costs.way_costs[way_idx];
 
         // Initial cost on classifier change
         let new_classifier = way_cost.initialclassifier;
@@ -1177,12 +1120,10 @@ impl<'a> SearchPassState<'a> {
             can_leave = false;
         }
 
+        let target_pos = edge.target_pos();
         let mut air_dist_opt = None;
         if let Some(max_cost) = self.max_cost_limit {
-            let d = spatial::distance(
-                Point2D::new(edge.target_lon, edge.target_lat),
-                ctx.target_mwp.crosspoint,
-            ) as u32;
+            let d = spatial::distance(target_pos, ctx.target_mwp.crosspoint) as u32;
             if curr.cost.saturating_add(d) > max_cost {
                 return;
             }
@@ -1201,48 +1142,96 @@ impl<'a> SearchPassState<'a> {
 
         let is_straight = edge.is_geometry_empty();
         let prev_pt = Point2D::new(curr.prev_lon, curr.prev_lat);
-        if is_straight {
-            if !curr_trs.is_empty()
-                && DecodedTurnRestriction::is_turn_forbidden(
-                    curr_trs,
-                    prev_pt,
-                    Point2D::new(edge.target_lon, edge.target_lat),
-                    ctx.is_bike_mode,
-                    ctx.is_car_mode,
-                )
-            {
-                return;
-            }
-        } else {
-            edge.fill_polyline(
-                ctx.graph,
-                &mut self.poly_buf,
-                curr.ilon,
-                curr.ilat,
-                curr.selev,
-                t_elev,
-            );
-            if self.poly_buf.len() < 2 {
-                return;
-            }
-            if !curr_trs.is_empty()
-                && DecodedTurnRestriction::is_turn_forbidden(
-                    curr_trs,
-                    prev_pt,
-                    self.poly_buf[1].to_2d(),
-                    ctx.is_bike_mode,
-                    ctx.is_car_mode,
-                )
-            {
-                return;
-            }
-        }
-
         let is_target_link = (curr.node_id == ctx.target_id1 && edge.target_id == ctx.target_id2)
             || (curr.node_id == ctx.target_id2 && edge.target_id == ctx.target_id1);
+        let use_fast_search = !is_target_link && ctx.car_kinematic.is_none();
 
-        if is_target_link {
+        let s_pt = Point3D::new(curr.ilon, curr.ilat, curr.selev);
+        let t_pt = Point3D::new(target_pos.lon, target_pos.lat, t_elev);
+
+        let mut path_state = curr.path_state;
+        let mut path_selev = curr.path_selev;
+        let mut chosen_history_idx = curr.history_idx;
+        let seg_dist_straight = if is_straight {
+            let precomputed = edge.straight_dist();
+            if precomputed > 0.0 {
+                precomputed
+            } else {
+                spatial::distance(s_pt.to_2d(), target_pos).round().max(1.0)
+            }
+        } else {
+            0.0
+        };
+
+        let search_ctx = SearchEdgeCtx {
+            s_pt,
+            t_pt,
+            way_cost,
+            elev_cfg: ctx.elev_cfg,
+            crossing_cfg: &ctx.crossing_cfg,
+            crossing_class,
+            old_prio: curr.priority_classifier,
+            prev_point: prev_pt,
+            nogos: ctx.nogos,
+            curr_trs,
+            is_bike_mode: ctx.is_bike_mode,
+            is_car_mode: ctx.is_car_mode,
+        };
+
+        let (nogo_cost, mut edge_cost, edge_dist, penultimate_pt) = if use_fast_search {
             if is_straight {
+                if !curr_trs.is_empty()
+                    && DecodedTurnRestriction::is_turn_forbidden(
+                        curr_trs,
+                        prev_pt,
+                        target_pos,
+                        ctx.is_bike_mode,
+                        ctx.is_car_mode,
+                    )
+                {
+                    return;
+                }
+                let nogo_cost = if !ctx.nogos.is_empty() {
+                    match check_segment_against_nogos(s_pt.to_2d(), target_pos, ctx.nogos) {
+                        NogoCheckResult::Blocked => return,
+                        NogoCheckResult::Pass { added_cost } => added_cost,
+                    }
+                } else {
+                    0
+                };
+                let cost = search_ctx.process_straight(
+                    seg_dist_straight,
+                    &mut path_state,
+                    &mut path_selev,
+                );
+                (nogo_cost, cost, seg_dist_straight, s_pt.to_2d())
+            } else {
+                let geom = edge.geometry(ctx.graph);
+                let Some((cost, dist, nogo_cost, penult)) = search_ctx.process_curved(
+                    geom,
+                    edge.is_reverse(),
+                    &mut path_state,
+                    &mut path_selev,
+                    &mut self.poly_buf,
+                ) else {
+                    return;
+                };
+                (nogo_cost, cost, dist, penult)
+            }
+        } else {
+            if is_straight {
+                if !curr_trs.is_empty()
+                    && DecodedTurnRestriction::is_turn_forbidden(
+                        curr_trs,
+                        prev_pt,
+                        target_pos,
+                        ctx.is_bike_mode,
+                        ctx.is_car_mode,
+                    )
+                {
+                    return;
+                }
+            } else {
                 edge.fill_polyline(
                     ctx.graph,
                     &mut self.poly_buf,
@@ -1251,208 +1240,196 @@ impl<'a> SearchPassState<'a> {
                     curr.selev,
                     t_elev,
                 );
-            }
-            let sliced = slice_to_crosspoint(&self.poly_buf, ctx.target_mwp.crosspoint);
-            if sliced.len() >= 2 {
-                if let NogoCheckResult::Pass {
-                    added_cost: nogo_cost,
-                } = check_polyline_against_nogos(&sliced, ctx.nogos)
+                if self.poly_buf.len() < 2 {
+                    return;
+                }
+                if !curr_trs.is_empty()
+                    && DecodedTurnRestriction::is_turn_forbidden(
+                        curr_trs,
+                        prev_pt,
+                        self.poly_buf[1].to_2d(),
+                        ctx.is_bike_mode,
+                        ctx.is_car_mode,
+                    )
                 {
-                    let mut path_state = curr.path_state;
-                    let mut path_selev = curr.path_selev;
-                    let edge_ctx = EdgeContext {
-                        crossing_class,
-                        old_prio: curr.priority_classifier,
-                        prev_point: prev_pt,
-                        is_start: false,
-                        is_detail: false,
-                        pre_paths,
-                    };
-                    let (mut edge_cost, _, _, _, mut penultimate_pt) = process_polyline(
-                        &sliced,
-                        &mut path_state,
-                        &mut path_selev,
-                        way_cost,
-                        &ctx.routing_configs(),
-                        &edge_ctx,
+                    return;
+                }
+            }
+
+            if is_target_link {
+                if is_straight {
+                    edge.fill_polyline(
+                        ctx.graph,
+                        &mut self.poly_buf,
+                        curr.ilon,
+                        curr.ilat,
+                        curr.selev,
+                        t_elev,
                     );
-                    let mut base_parent_cost = curr.cost;
-                    let mut chosen_h_idx = curr.history_idx;
-                    let mut valid = edge_cost != u32::MAX;
-                    if valid && curr.cost == 0 && way_cost.istrafficbackbone {
-                        edge_cost = 0;
-                    }
-                    if extra_cands.len() > 1 {
-                        let mut best_combined = if valid {
-                            base_parent_cost.saturating_add(edge_cost)
-                        } else {
-                            u32::MAX
+                }
+                let sliced = slice_to_crosspoint(&self.poly_buf, ctx.target_mwp.crosspoint);
+                if sliced.len() >= 2 {
+                    if let NogoCheckResult::Pass {
+                        added_cost: nogo_cost,
+                    } = check_polyline_against_nogos(&sliced, ctx.nogos)
+                    {
+                        let mut target_state = curr.path_state;
+                        let mut target_selev = curr.path_selev;
+                        let edge_ctx = EdgeContext {
+                            crossing_class,
+                            old_prio: curr.priority_classifier,
+                            prev_point: prev_pt,
+                            is_start: false,
+                            is_detail: false,
+                            pre_paths,
                         };
-                        for cand in extra_cands {
-                            if (cand.history_idx == curr.history_idx && cand.cost == curr.cost)
-                                || cand.cost >= best_combined
-                            {
-                                continue;
-                            }
-                            let cand_dest = cand.in_destination;
-                            let cand_can_leave = cand.can_leave_destination;
-                            if !is_destination && cand_dest && !cand_can_leave {
-                                continue;
-                            }
-                            let mut cand_state = PathState {
-                                ehbd: cand.ehbd,
-                                ehbu: cand.ehbu,
-                                ..Default::default()
+                        let (mut t_edge_cost, _, _, _, mut penultimate_pt) = process_polyline(
+                            &sliced,
+                            &mut target_state,
+                            &mut target_selev,
+                            way_cost,
+                            &ctx.routing_configs(),
+                            &edge_ctx,
+                        );
+                        let mut base_parent_cost = curr.cost;
+                        let mut chosen_h_idx = curr.history_idx;
+                        let mut valid = t_edge_cost != u32::MAX;
+                        if valid && curr.cost == 0 && way_cost.istrafficbackbone {
+                            t_edge_cost = 0;
+                        }
+                        if extra_cands.len() > 1 {
+                            let mut best_combined = if valid {
+                                base_parent_cost.saturating_add(t_edge_cost)
+                            } else {
+                                u32::MAX
                             };
-                            let mut cand_selev = cand.path_selev;
-                            let (mut cand_edge_cost, _, _, _, cand_penult) = process_polyline(
-                                &sliced,
-                                &mut cand_state,
-                                &mut cand_selev,
-                                way_cost,
-                                &ctx.routing_configs(),
-                                &edge_ctx,
-                            );
-                            if cand_edge_cost == u32::MAX {
-                                continue;
-                            }
-                            if cand.cost == 0 && way_cost.istrafficbackbone {
-                                cand_edge_cost = 0;
-                            }
-                            let combined = cand.cost.saturating_add(cand_edge_cost);
-                            if !valid || combined < best_combined {
-                                valid = true;
-                                best_combined = combined;
-                                base_parent_cost = cand.cost;
-                                edge_cost = cand_edge_cost;
-                                path_state = cand_state;
-                                path_selev = cand_selev;
-                                chosen_h_idx = cand.history_idx;
-                                penultimate_pt = cand_penult;
+                            for cand in extra_cands {
+                                if (cand.history_idx == curr.history_idx && cand.cost == curr.cost)
+                                    || cand.cost >= best_combined
+                                {
+                                    continue;
+                                }
+                                let cand_dest = cand.in_destination;
+                                let cand_can_leave = cand.can_leave_destination;
+                                if !is_destination && cand_dest && !cand_can_leave {
+                                    continue;
+                                }
+                                let mut cand_state = PathState {
+                                    ehbd: cand.ehbd,
+                                    ehbu: cand.ehbu,
+                                    ..Default::default()
+                                };
+                                let mut cand_selev = cand.path_selev;
+                                let (mut cand_edge_cost, _, _, _, cand_penult) = process_polyline(
+                                    &sliced,
+                                    &mut cand_state,
+                                    &mut cand_selev,
+                                    way_cost,
+                                    &ctx.routing_configs(),
+                                    &edge_ctx,
+                                );
+                                if cand_edge_cost == u32::MAX {
+                                    continue;
+                                }
+                                if cand.cost == 0 && way_cost.istrafficbackbone {
+                                    cand_edge_cost = 0;
+                                }
+                                let combined = cand.cost.saturating_add(cand_edge_cost);
+                                if !valid || combined < best_combined {
+                                    valid = true;
+                                    best_combined = combined;
+                                    base_parent_cost = cand.cost;
+                                    t_edge_cost = cand_edge_cost;
+                                    target_state = cand_state;
+                                    target_selev = cand_selev;
+                                    chosen_h_idx = cand.history_idx;
+                                    penultimate_pt = cand_penult;
+                                }
                             }
                         }
-                    }
-                    if valid {
-                        edge_cost = edge_cost
-                            .saturating_add(classifier_cost)
-                            .saturating_add(nogo_cost);
-                        let target_cost = base_parent_cost.saturating_add(edge_cost);
-                        if target_cost < self.final_cost {
-                            self.final_cost = target_cost;
-                            let h_idx = self.alloc_history(HistoryStep {
-                                node_id: 0,
-                                from_node_id: curr.node_id,
-                                cost: target_cost,
-                                global_edge_idx: edge.edge_idx,
-                                edge_idx: edge_idx as u16,
-                                maxspeed: way_cost.maxspeed,
-                                prev_idx: chosen_h_idx,
-                            });
-                            self.sliced_map.insert(h_idx, sliced);
-                            let node_idx = self.node_pool.alloc(SearchNode {
-                                node_id: 0,
-                                from_node_id: curr.node_id,
-                                ilon: ctx.target_mwp.crosspoint.lon,
-                                ilat: ctx.target_mwp.crosspoint.lat,
-                                cost: target_cost,
-                                air_dist: 0,
-                                priority: target_cost,
-                                path_state,
-                                prev_lon: penultimate_pt.lon,
-                                prev_lat: penultimate_pt.lat,
-                                priority_classifier: curr.priority_classifier,
-                                down_div: 0,
-                                up_div: 0,
-                                history_idx: h_idx,
-                                selev: 0,
-                                path_selev,
-                                last_classifier: 0,
-                                in_destination: false,
-                                can_leave_destination: false,
-                                has_tr: false,
-                                edge_idx: edge.edge_idx,
-                                rev_edge_idx: edge.rev_edge_idx,
-                                out_edges_start: 0,
-                                out_edges_count: 0,
-                                node_desc_id: NO_DESC,
-                            });
-                            self.open_set.push(HeapItem {
-                                priority: target_cost,
-                                node_idx,
-                            });
-                            self.best_target_history = Some(h_idx);
+                        if valid {
+                            t_edge_cost = t_edge_cost
+                                .saturating_add(classifier_cost)
+                                .saturating_add(nogo_cost);
+                            let target_cost = base_parent_cost.saturating_add(t_edge_cost);
+                            if target_cost < self.final_cost {
+                                self.final_cost = target_cost;
+                                let h_idx = self.alloc_history(HistoryStep {
+                                    node_id: 0,
+                                    from_node_id: curr.node_id,
+                                    cost: target_cost,
+                                    global_edge_idx: edge.edge_idx,
+                                    edge_idx: edge_idx as u16,
+                                    maxspeed: way_cost.maxspeed,
+                                    prev_idx: chosen_h_idx,
+                                });
+                                self.sliced_map.insert(h_idx, sliced);
+                                let node_idx = self.node_pool.alloc(SearchNode {
+                                    node_id: 0,
+                                    from_node_id: curr.node_id,
+                                    ilon: ctx.target_mwp.crosspoint.lon,
+                                    ilat: ctx.target_mwp.crosspoint.lat,
+                                    cost: target_cost,
+                                    air_dist: 0,
+                                    priority: target_cost,
+                                    path_state: target_state,
+                                    prev_lon: penultimate_pt.lon,
+                                    prev_lat: penultimate_pt.lat,
+                                    priority_classifier: curr.priority_classifier,
+                                    down_div: 0,
+                                    up_div: 0,
+                                    history_idx: h_idx,
+                                    selev: 0,
+                                    path_selev: target_selev,
+                                    last_classifier: 0,
+                                    in_destination: false,
+                                    can_leave_destination: false,
+                                    has_tr: false,
+                                    edge_idx: edge.edge_idx,
+                                    rev_edge_idx: edge.rev_edge_idx,
+                                    out_edges_start: 0,
+                                    out_edges_count: 0,
+                                    node_desc_id: NO_DESC,
+                                });
+                                self.open_set.push(HeapItem {
+                                    priority: target_cost,
+                                    node_idx,
+                                });
+                                self.best_target_history = Some(h_idx);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let mut path_state = curr.path_state;
-        let mut path_selev = curr.path_selev;
-        let mut chosen_history_idx = curr.history_idx;
-        let edge_ctx = EdgeContext {
-            crossing_class,
-            old_prio: curr.priority_classifier,
-            prev_point: prev_pt,
-            is_start: false,
-            is_detail: false,
-            pre_paths,
-        };
-        let routing_cfgs = ctx.routing_configs();
-        let seg_dist_straight = if is_straight {
-            if edge.straight_dist > 0.0 {
-                edge.straight_dist as f64
+            let edge_ctx = EdgeContext {
+                crossing_class,
+                old_prio: curr.priority_classifier,
+                prev_point: prev_pt,
+                is_start: false,
+                is_detail: false,
+                pre_paths,
+            };
+            let routing_cfgs = ctx.routing_configs();
+            let straight_pts = [s_pt, t_pt];
+            let poly: &[Point3D] = if is_straight {
+                &straight_pts
             } else {
-                spatial::distance(
-                    Point2D::new(curr.ilon, curr.ilat),
-                    Point2D::new(edge.target_lon, edge.target_lat),
-                )
-                .round()
-                .max(1.0)
-            }
-        } else {
-            0.0
-        };
-        let (nogo_cost, (mut edge_cost, edge_dist, _, _, penultimate_pt)) = if is_straight {
-            let nogo_res = check_segment_against_nogos(
-                Point2D::new(curr.ilon, curr.ilat),
-                Point2D::new(edge.target_lon, edge.target_lat),
-                ctx.nogos,
+                &self.poly_buf
+            };
+            let nc = match check_polyline_against_nogos(poly, ctx.nogos) {
+                NogoCheckResult::Blocked => return,
+                NogoCheckResult::Pass { added_cost } => added_cost,
+            };
+            let (ec, ed, _, _, penult) = process_polyline(
+                poly,
+                &mut path_state,
+                &mut path_selev,
+                way_cost,
+                &routing_cfgs,
+                &edge_ctx,
             );
-            let nogo_cost = match nogo_res {
-                NogoCheckResult::Blocked => return,
-                NogoCheckResult::Pass { added_cost } => added_cost,
-            };
-            (
-                nogo_cost,
-                process_straight_edge(
-                    Point3D::new(curr.ilon, curr.ilat, curr.selev),
-                    Point3D::new(edge.target_lon, edge.target_lat, t_elev),
-                    seg_dist_straight,
-                    &mut path_state,
-                    &mut path_selev,
-                    way_cost,
-                    &routing_cfgs,
-                    &edge_ctx,
-                ),
-            )
-        } else {
-            let nogo_res = check_polyline_against_nogos(&self.poly_buf, ctx.nogos);
-            let nogo_cost = match nogo_res {
-                NogoCheckResult::Blocked => return,
-                NogoCheckResult::Pass { added_cost } => added_cost,
-            };
-            (
-                nogo_cost,
-                process_polyline(
-                    &self.poly_buf,
-                    &mut path_state,
-                    &mut path_selev,
-                    way_cost,
-                    &routing_cfgs,
-                    &edge_ctx,
-                ),
-            )
+            (nc, ec, ed, penult)
         };
         if edge_cost == u32::MAX {
             return;
@@ -1490,26 +1467,56 @@ impl<'a> SearchPassState<'a> {
                     ..Default::default()
                 };
                 let mut cand_selev = cand.path_selev;
-                let (mut cand_edge_cost, _, _, _, _) = if is_straight {
-                    process_straight_edge(
-                        Point3D::new(curr.ilon, curr.ilat, curr.selev),
-                        Point3D::new(edge.target_lon, edge.target_lat, t_elev),
-                        seg_dist_straight,
-                        &mut cand_state,
-                        &mut cand_selev,
-                        way_cost,
-                        &routing_cfgs,
-                        &edge_ctx,
-                    )
+                let cand_search_ctx = SearchEdgeCtx {
+                    nogos: &[],
+                    curr_trs: &[],
+                    ..search_ctx
+                };
+                let mut cand_edge_cost = if use_fast_search {
+                    if is_straight {
+                        cand_search_ctx.process_straight(
+                            seg_dist_straight,
+                            &mut cand_state,
+                            &mut cand_selev,
+                        )
+                    } else {
+                        let geom = edge.geometry(ctx.graph);
+                        let Some((c, _, _, _)) = cand_search_ctx.process_curved(
+                            geom,
+                            edge.is_reverse(),
+                            &mut cand_state,
+                            &mut cand_selev,
+                            &mut self.poly_buf,
+                        ) else {
+                            continue;
+                        };
+                        c
+                    }
                 } else {
+                    let edge_ctx = EdgeContext {
+                        crossing_class,
+                        old_prio: curr.priority_classifier,
+                        prev_point: prev_pt,
+                        is_start: false,
+                        is_detail: false,
+                        pre_paths,
+                    };
+                    let routing_cfgs = ctx.routing_configs();
+                    let straight_pts = [s_pt, t_pt];
+                    let poly: &[Point3D] = if is_straight {
+                        &straight_pts
+                    } else {
+                        &self.poly_buf
+                    };
                     process_polyline(
-                        &self.poly_buf,
+                        poly,
                         &mut cand_state,
                         &mut cand_selev,
                         way_cost,
                         &routing_cfgs,
                         &edge_ctx,
                     )
+                    .0
                 };
                 if cand_edge_cost == u32::MAX {
                     continue;
@@ -1536,7 +1543,7 @@ impl<'a> SearchPassState<'a> {
             .saturating_add(nogo_cost);
 
         if let Some(ref_nodes) = ctx.ref_nodes {
-            let source_id = Point2D::new(curr.ilon, curr.ilat).node_id();
+            let source_id = curr.node_id;
             let target_id = edge.target_id;
             if ref_nodes.contains(&source_id) && ref_nodes.contains(&target_id) {
                 let reftrackcost = edge_dist.round().max(1.0) as u32;
@@ -1592,7 +1599,7 @@ impl<'a> SearchPassState<'a> {
                 if let Some(desc_bytes) = edge.description(ctx.graph) {
                     ctx.lookups.way.decode_into(
                         &mut self.way_lookup_buf,
-                        edge.is_reverse,
+                        edge.is_reverse(),
                         desc_bytes,
                     );
                     self.evaluator.evaluate_way(&self.way_lookup_buf);
@@ -1646,23 +1653,16 @@ impl<'a> SearchPassState<'a> {
             return;
         }
         if let Some(max_cost) = self.max_cost_limit {
-            let d = air_dist_opt.unwrap_or_else(|| {
-                spatial::distance(
-                    Point2D::new(edge.target_lon, edge.target_lat),
-                    ctx.target_mwp.crosspoint,
-                ) as u32
-            });
+            let d = air_dist_opt
+                .unwrap_or_else(|| spatial::distance(target_pos, ctx.target_mwp.crosspoint) as u32);
             if new_cost.saturating_add(d) > max_cost {
                 return;
             }
             air_dist_opt = Some(d);
         }
 
-        if self.is_edge_closed(edge.edge_idx) {
-            return;
-        }
-
         // Fast dominance check against existing candidate paths on this edge (if any exist)
+        let edge_slot = self.edge_table.open_slot(edge.edge_idx);
         let mut new_cand = CandidateState::with_context(
             new_cost,
             path_state.ehbd,
@@ -1672,26 +1672,12 @@ impl<'a> SearchPassState<'a> {
             new_destination,
             can_leave,
         );
-        if let Some(&entry_idx) = self.edge_heads.get(&edge.edge_idx) {
-            let edge_entry = &self.edge_states_pool[entry_idx as usize];
-            let mut dominated = false;
-            for cand in edge_entry.candidates() {
-                if new_cand.is_definitely_worse_than(cand, down_div, up_div)
-                    || (down_div >= 0
-                        && new_cand.cost >= cand.cost
-                        && (down_div == 0 || new_cand.ehbd >= cand.ehbd)
-                        && (up_div == 0 || new_cand.ehbu >= cand.ehbu)
-                        && new_cand.in_destination == cand.in_destination
-                        && new_cand.can_leave_destination == cand.can_leave_destination
-                        && new_cand.path_selev == cand.path_selev)
-                {
-                    dominated = true;
-                    break;
-                }
-            }
-            if dominated {
-                return;
-            }
+        if edge_slot != 0
+            && self
+                .edge_table
+                .is_dominated_at_slot(edge_slot, &new_cand, down_div, up_div)
+        {
+            return;
         }
 
         let h_idx = self.alloc_history(HistoryStep {
@@ -1705,24 +1691,18 @@ impl<'a> SearchPassState<'a> {
         });
         new_cand.history_idx = h_idx;
 
-        let edge_entry = self.get_or_create_edge_state(edge.edge_idx);
-        edge_entry.retain(|cand| !cand.is_definitely_worse_than(&new_cand, down_div, up_div));
+        self.edge_table
+            .insert_at_slot(edge.edge_idx, edge_slot, new_cand, down_div, up_div);
 
-        edge_entry.push(new_cand);
-
-        let air_dist = air_dist_opt.unwrap_or_else(|| {
-            spatial::distance(
-                Point2D::new(edge.target_lon, edge.target_lat),
-                ctx.target_mwp.crosspoint,
-            ) as u32
-        });
+        let air_dist = air_dist_opt
+            .unwrap_or_else(|| spatial::distance(target_pos, ctx.target_mwp.crosspoint) as u32);
         let priority = new_cost.saturating_add((air_dist as f64 * ctx.air_distance_factor) as u32);
 
         let node_idx = self.node_pool.alloc(SearchNode {
             node_id: edge.target_id,
             from_node_id: curr.node_id,
-            ilon: edge.target_lon,
-            ilat: edge.target_lat,
+            ilon: target_pos.lon,
+            ilat: target_pos.lat,
             cost: new_cost,
             air_dist,
             priority,
@@ -1738,7 +1718,7 @@ impl<'a> SearchPassState<'a> {
             last_classifier: new_classifier,
             in_destination: new_destination,
             can_leave_destination: can_leave,
-            has_tr: edge.has_target_tr,
+            has_tr: edge.has_target_tr(),
             edge_idx: edge.edge_idx,
             rev_edge_idx: edge.rev_edge_idx,
             out_edges_start: edge.target_edges_start,

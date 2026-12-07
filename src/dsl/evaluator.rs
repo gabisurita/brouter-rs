@@ -15,20 +15,36 @@ use super::lookups::ContextLookups;
 use super::parser::Profile;
 
 /// Computed cost metrics for an OSM way segment.
+/// Hot search-loop fields are grouped at the start of the struct for cache-line locality.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WayCostResult {
+    // Hot A* search fields (first ~80 bytes)
     pub costfactor: f32,
     pub turncost: f32,
     pub uphillcostfactor: f32,
     pub downhillcostfactor: f32,
     pub initialcost: f32,
-    pub nodeaccessgranted: bool,
-    pub initialclassifier: u8,
-    pub trafficsourcedensity: f32,
-    pub istrafficbackbone: bool,
+    pub uphillcutoff_f: f32,
+    pub downhillcutoff_f: f32,
+    pub uphillmaxslope_f: f32,
+    pub downhillmaxslope_f: f32,
+    pub downhillcost_inv: f32,
+    pub downhillmaxslopecost_inv: f32,
+    pub uphillcost_inv: f32,
+    pub uphillmaxslopecost_inv: f32,
+    pub downhillcostdiv: i32,
+    pub uphillcostdiv: i32,
     pub priorityclassifier: i32,
     pub classifiermask: i32,
     pub maxspeed: f32,
+    pub foreign_var_0: f32,
+    pub initialclassifier: u8,
+    pub nodeaccessgranted: bool,
+    pub istrafficbackbone: bool,
+    // Cold / detail-mode / derived fields
+    pub downhillmaxslopecostdiv: i32,
+    pub uphillmaxslopecostdiv: i32,
+    pub trafficsourcedensity: f32,
     pub uphillcost: f32,
     pub downhillcost: f32,
     pub uphillcutoff: f32,
@@ -39,20 +55,10 @@ pub struct WayCostResult {
     pub downhillmaxslopecost: f32,
     pub maxspeed_explicit: f32,
     pub minspeed: f32,
-    // Precomputed derived fields
-    pub uphillcutoff_f: f32,
-    pub downhillcutoff_f: f32,
-    pub uphillmaxslope_f: f32,
-    pub downhillmaxslope_f: f32,
     pub uphillcutoff_i: i32,
     pub downhillcutoff_i: i32,
     pub uphillmaxslope_i: i32,
     pub downhillmaxslope_i: i32,
-    pub downhillcostdiv: i32,
-    pub downhillmaxslopecostdiv: i32,
-    pub uphillcostdiv: i32,
-    pub uphillmaxslopecostdiv: i32,
-    pub foreign_var_0: f32,
 }
 
 impl WayCostResult {
@@ -89,6 +95,27 @@ impl WayCostResult {
             1_000_000 / up_max_cost
         } else {
             self.uphillcostdiv
+        };
+
+        self.downhillcost_inv = if self.downhillcostdiv > 0 {
+            1.0 / self.downhillcostdiv as f32
+        } else {
+            0.0
+        };
+        self.downhillmaxslopecost_inv = if self.downhillmaxslopecostdiv > 0 {
+            1.0 / self.downhillmaxslopecostdiv as f32
+        } else {
+            0.0
+        };
+        self.uphillcost_inv = if self.uphillcostdiv > 0 {
+            1.0 / self.uphillcostdiv as f32
+        } else {
+            0.0
+        };
+        self.uphillmaxslopecost_inv = if self.uphillmaxslopecostdiv > 0 {
+            1.0 / self.uphillmaxslopecostdiv as f32
+        } else {
+            0.0
         };
     }
 }

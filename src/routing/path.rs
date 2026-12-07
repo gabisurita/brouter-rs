@@ -153,7 +153,127 @@ impl StdPathCalculator {
         incline
     }
 
-    /// Evaluates a road segment with turn cost, elevation hysteresis, and kinematics (`StdPath`).
+    /// Updates a single elevation hysteresis buffer (uphill or downhill) and returns
+    /// `(slope_weight, elevation_cost)` using precomputed inverse divisors.
+    #[inline(always)]
+    fn eval_hysteresis_buffer(
+        buf: &mut i32,
+        dist_int: i32,
+        dist_f: f32,
+        max_slope_f: f32,
+        cost_inv: f32,
+        max_slope_cost_inv: f32,
+        elev_cfg: &ElevationConfig,
+    ) -> (f32, f32) {
+        let val = *buf;
+        if elev_cfg.buffer_reduce == 0
+            && elev_cfg.penalty_buffer >= 0
+            && elev_cfg.max_buffer >= elev_cfg.penalty_buffer
+        {
+            // Branchless fast path for the standard `buffer_reduce == 0` case (99%+ of profiles).
+            let weight = if val > elev_cfg.penalty_buffer {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let reduce = (val - elev_cfg.max_buffer).max(0);
+            *buf = val.clamp(0, elev_cfg.max_buffer);
+
+            let r_f = reduce as f32;
+            let max_h = dist_f * max_slope_f;
+            let raw = r_f.min(max_h) * cost_inv + (0.0f32).max(r_f - max_h) * max_slope_cost_inv;
+            let cost = if reduce > 0 && raw > 0.0 { raw } else { 0.0f32 };
+            return (weight, cost);
+        }
+
+        if val > elev_cfg.penalty_buffer {
+            let mut weight = 1.0f32;
+            let excess = val - elev_cfg.penalty_buffer;
+            let mut reduce = dist_int * elev_cfg.buffer_reduce;
+            if reduce > excess {
+                weight = excess as f32 / reduce as f32;
+                reduce = excess;
+            }
+            let excess_max = val - elev_cfg.max_buffer;
+            if reduce < excess_max {
+                reduce = excess_max;
+            }
+            *buf = val - reduce;
+
+            let r_f = reduce as f32;
+            let max_h = dist_f * max_slope_f;
+            let raw = r_f.min(max_h) * cost_inv + (0.0f32).max(r_f - max_h) * max_slope_cost_inv;
+            let cost = if raw > 0.0 { raw } else { 0.0f32 };
+            (weight, cost)
+        } else {
+            if val < 0 {
+                *buf = 0;
+            }
+            (0.0f32, 0.0f32)
+        }
+    }
+
+    /// Core turn + elevation hysteresis + slope-weighted cost calculation shared by
+    /// both hot A* search and detailed track re-evaluation.
+    #[inline(always)]
+    fn eval_section_core(
+        state: &mut PathState,
+        way_cost: &WayCostResult,
+        elev_cfg: &ElevationConfig,
+        dist: Distance,
+        delta_h_micros: i32,
+        cos_angle: f64,
+        crossing_penalty: i32,
+    ) -> (f64, i32, f64, f32) {
+        let dist_int = dist as i32;
+        let dist_f = dist_int as f32;
+
+        // 1. Turn penalty with crossing cost
+        let turn_cost = if way_cost.turncost > 0.0 {
+            ((1.0 - cos_angle) * way_cost.turncost as f64 + 0.2) as i32 + crossing_penalty
+        } else {
+            crossing_penalty
+        };
+
+        // 2. Elevation penalty with hysteresis buffers (matching Java `int += float` semantics)
+        state.ehbd = (state.ehbd as f32
+            + (delta_h_micros.saturating_neg() as f32 - dist_f * way_cost.downhillcutoff_f))
+            as i32;
+        state.ehbu =
+            (state.ehbu as f32 + (delta_h_micros as f32 - dist_f * way_cost.uphillcutoff_f)) as i32;
+
+        let (downweight, elev_cost_down) = Self::eval_hysteresis_buffer(
+            &mut state.ehbd,
+            dist_int,
+            dist_f,
+            way_cost.downhillmaxslope_f,
+            way_cost.downhillcost_inv,
+            way_cost.downhillmaxslopecost_inv,
+            elev_cfg,
+        );
+        let (upweight, elev_cost_up) = Self::eval_hysteresis_buffer(
+            &mut state.ehbu,
+            dist_int,
+            dist_f,
+            way_cost.uphillmaxslope_f,
+            way_cost.uphillcost_inv,
+            way_cost.uphillmaxslopecost_inv,
+            elev_cfg,
+        );
+
+        // 3. Slope-dependent effective costfactor
+        let cf = way_cost.costfactor;
+        let costfactor = way_cost.uphillcostfactor * upweight
+            + cf * (1.0 - upweight - downweight)
+            + way_cost.downhillcostfactor * downweight;
+        let total_elev_cost = elev_cost_down as f64 + elev_cost_up as f64;
+        let section_cost =
+            turn_cost as f64 + total_elev_cost + (dist_f * costfactor + 0.5f32) as f64;
+
+        (section_cost, turn_cost, total_elev_cost, costfactor)
+    }
+
+    /// Evaluates a road segment with turn cost, elevation hysteresis, and optional kinematics (`StdPath`).
     pub fn process_section(
         state: &mut PathState,
         way_cost: &WayCostResult,
@@ -161,115 +281,21 @@ impl StdPathCalculator {
         kinematic_cfg: &KinematicConfig,
         input: &SectionInput,
     ) -> SectionCost {
-        let dist = input.dist;
-        let delta_h_micros = input.delta_h_micros;
-        let cos_angle = input.cos_angle;
-        let crossing_penalty = input.crossing_penalty;
-        let is_detail = input.is_detail;
+        let (section_cost, turn_cost, total_elev_cost, costfactor) = Self::eval_section_core(
+            state,
+            way_cost,
+            elev_cfg,
+            input.dist,
+            input.delta_h_micros,
+            input.cos_angle,
+            input.crossing_penalty,
+        );
+        let section_cost_int = section_cost.max(0.0) as u32;
 
-        let turncost_base = way_cost.turncost;
-        let uphillcutoff = way_cost.uphillcutoff_f;
-        let downhillcutoff = way_cost.downhillcutoff_f;
-        let uphillmaxslope = way_cost.uphillmaxslope_f;
-        let downhillmaxslope = way_cost.downhillmaxslope_f;
-
-        let cfup = way_cost.uphillcostfactor;
-        let cfdown = way_cost.downhillcostfactor;
-        let cf = way_cost.costfactor;
-
-        let downhillcostdiv = way_cost.downhillcostdiv;
-        let downhillmaxslopecostdiv = way_cost.downhillmaxslopecostdiv;
-        let uphillcostdiv = way_cost.uphillcostdiv;
-        let uphillmaxslopecostdiv = way_cost.uphillmaxslopecostdiv;
-
-        let dist_int = dist as i32;
-        let dist_f = dist_int as f32;
-
-        // 1. Turn penalty with crossing cost
-        let turn_cost = ((1.0 - cos_angle) * turncost_base as f64 + 0.2) as i32 + crossing_penalty;
-        let mut section_cost = turn_cost as f64;
-
-        // 2. Elevation penalty with hysteresis buffer (matching Java `int += float` semantics)
-        state.ehbd = (state.ehbd as f32
-            + (delta_h_micros.saturating_neg() as f32 - dist_f * downhillcutoff))
-            as i32;
-        state.ehbu = (state.ehbu as f32 + (delta_h_micros as f32 - dist_f * uphillcutoff)) as i32;
-
-        let mut downweight = 0.0f32;
-        let mut total_elev_cost = 0.0f64;
-
-        if state.ehbd > elev_cfg.penalty_buffer {
-            downweight = 1.0;
-            let excess = state.ehbd - elev_cfg.penalty_buffer;
-            let mut reduce = dist_int * elev_cfg.buffer_reduce;
-            if reduce > excess {
-                downweight = excess as f32 / reduce as f32;
-                reduce = excess;
-            }
-            let excess_max = state.ehbd - elev_cfg.max_buffer;
-            if reduce < excess_max {
-                reduce = excess_max;
-            }
-            state.ehbd -= reduce;
-
-            let mut elev_cost_down = 0.0f32;
-            if downhillcostdiv > 0 {
-                elev_cost_down +=
-                    (reduce as f32).min(dist_f * downhillmaxslope) / downhillcostdiv as f32;
-            }
-            if downhillmaxslopecostdiv > 0 {
-                elev_cost_down += (0.0f32).max(reduce as f32 - dist_f * downhillmaxslope)
-                    / downhillmaxslopecostdiv as f32;
-            }
-            if elev_cost_down > 0.0 {
-                section_cost += elev_cost_down as f64;
-                total_elev_cost += elev_cost_down as f64;
-            }
-        } else if state.ehbd < 0 {
-            state.ehbd = 0;
-        }
-
-        let mut upweight = 0.0f32;
-        if state.ehbu > elev_cfg.penalty_buffer {
-            upweight = 1.0;
-            let excess = state.ehbu - elev_cfg.penalty_buffer;
-            let mut reduce = dist_int * elev_cfg.buffer_reduce;
-            if reduce > excess {
-                upweight = excess as f32 / reduce as f32;
-                reduce = excess;
-            }
-            let excess_max = state.ehbu - elev_cfg.max_buffer;
-            if reduce < excess_max {
-                reduce = excess_max;
-            }
-            state.ehbu -= reduce;
-
-            let mut elev_cost_up = 0.0f32;
-            if uphillcostdiv > 0 {
-                elev_cost_up += (reduce as f32).min(dist_f * uphillmaxslope) / uphillcostdiv as f32;
-            }
-            if uphillmaxslopecostdiv > 0 {
-                elev_cost_up += (0.0f32).max(reduce as f32 - dist_f * uphillmaxslope)
-                    / uphillmaxslopecostdiv as f32;
-            }
-            if elev_cost_up > 0.0 {
-                section_cost += elev_cost_up as f64;
-                total_elev_cost += elev_cost_up as f64;
-            }
-        } else if state.ehbu < 0 {
-            state.ehbu = 0;
-        }
-
-        // 3. Slope-dependent effective costfactor
-        let costfactor = cfup * upweight + cf * (1.0 - upweight - downweight) + cfdown * downweight;
-        section_cost += (dist_f * costfactor + 0.5f32) as f64;
-
-        let section_cost_int = (section_cost.max(0.0)) as u32;
-
-        // 4. Kinematics (travel time & energy) - only computed in detail mode matching BRouter
-        let (dt, energy) = if is_detail {
-            let seg_d = dist_int as f64;
-            let delta_h = delta_h_micros as f64 * 1e-6;
+        // Kinematics (travel time & energy) - only computed in detail mode matching BRouter
+        let (dt, energy) = if input.is_detail {
+            let seg_d = (input.dist as i32) as f64;
+            let delta_h = input.delta_h_micros as f64 * 1e-6;
             let incline = Self::calc_incline(&mut state.elevation_buffer, delta_h, seg_d);
             let (speed, energy) = kinematic_cfg.compute_speed_and_energy(
                 seg_d,
@@ -299,6 +325,29 @@ impl StdPathCalculator {
             time_seconds: dt,
             energy_joules: energy,
         }
+    }
+
+    /// Hot A* search entry point returning only integer section cost (omits kinematics and packaging).
+    #[inline(always)]
+    pub fn process_section_search(
+        state: &mut PathState,
+        way_cost: &WayCostResult,
+        elev_cfg: &ElevationConfig,
+        dist: Distance,
+        delta_h_micros: i32,
+        cos_angle: f64,
+        crossing_penalty: i32,
+    ) -> Cost {
+        let (section_cost, _, _, _) = Self::eval_section_core(
+            state,
+            way_cost,
+            elev_cfg,
+            dist,
+            delta_h_micros,
+            cos_angle,
+            crossing_penalty,
+        );
+        section_cost.max(0.0) as u32
     }
 
     /// Evaluates a road segment using `KinematicPath` or `KinematicNoCostPath` (`CarKinematicModel`).
@@ -449,20 +498,20 @@ impl StdPathCalculator {
     }
 
     /// Calculates the elevation buffer correction term matching BRouter's `StdPath.elevationCorrection`.
-    #[inline]
+    #[inline(always)]
     pub fn elevation_correction(
         ehbd: i32,
         ehbu: i32,
         downhillcostdiv: i32,
         uphillcostdiv: i32,
     ) -> u32 {
-        let down = if downhillcostdiv > 0 {
-            (ehbd / downhillcostdiv).max(0) as u32
+        let down = if downhillcostdiv > 0 && ehbd > 0 {
+            (ehbd / downhillcostdiv) as u32
         } else {
             0
         };
-        let up = if uphillcostdiv > 0 {
-            (ehbu / uphillcostdiv).max(0) as u32
+        let up = if uphillcostdiv > 0 && ehbu > 0 {
+            (ehbu / uphillcostdiv) as u32
         } else {
             0
         };

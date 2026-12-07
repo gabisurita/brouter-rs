@@ -69,9 +69,9 @@ impl AStarRouter {
             let mut endpoint_origin_ele2: Option<i16> = None;
             let mut way_kv_str = String::new();
             let edges = graph.get_edges(step.from_node_id);
-            let local_match = ((step.edge_idx as usize) < edges.len()
-                && (step.node_id == 0 || edges[step.edge_idx as usize].target_id == step.node_id))
-                .then(|| &edges[step.edge_idx as usize]);
+            let local_match = edges
+                .get(step.edge_idx as usize)
+                .filter(|e| step.node_id == 0 || e.target_id == step.node_id);
             let step_edge = if step.global_edge_idx != u32::MAX {
                 edges
                     .iter()
@@ -96,7 +96,7 @@ impl AStarRouter {
             let mut step_has_way_tags = false;
             if let Some(e) = step_edge {
                 step_edge_idx = e.edge_idx;
-                step_way_cost = get_way_cost(cached_way_costs, e.desc_id, e.is_reverse);
+                step_way_cost = get_way_cost(cached_way_costs, e.desc_id(), e.is_reverse());
                 if s_i == steps.len() - 1 {
                     if let (Some(sliced), Some(from_node)) = (
                         step.sliced_points.as_ref(),
@@ -136,7 +136,7 @@ impl AStarRouter {
                 if let Some(desc_bytes) = e.description(graph) {
                     lookups
                         .way
-                        .decode_into(&mut way_buf, e.is_reverse, desc_bytes);
+                        .decode_into(&mut way_buf, e.is_reverse(), desc_bytes);
                     way_kv_str = lookups.way.format_key_values(&way_buf);
                     step_has_way_tags = true;
                 }
@@ -211,9 +211,11 @@ impl AStarRouter {
                         if prev_from_id != 0 && e.target_id == prev_from_id {
                             continue;
                         }
-                        if let Some(wc) = get_way_cost(cached_way_costs, e.desc_id, e.is_reverse) {
+                        if let Some(wc) =
+                            get_way_cost(cached_way_costs, e.desc_id(), e.is_reverse())
+                        {
                             let p2 = if e.is_geometry_empty() {
-                                Point2D::new(e.target_lon, e.target_lat)
+                                e.target_pos()
                             } else {
                                 e.fill_polyline(
                                     graph,
@@ -226,7 +228,7 @@ impl AStarRouter {
                                 if tmp_poly.len() >= 2 {
                                     tmp_poly[1].to_2d()
                                 } else {
-                                    Point2D::new(e.target_lon, e.target_lat)
+                                    e.target_pos()
                                 }
                             };
                             let (ang, _) = calc_angle(prev_pos, p1, p2);

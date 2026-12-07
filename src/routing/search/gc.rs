@@ -116,20 +116,22 @@ impl<'a> SearchPassState<'a> {
                     if self.is_edge_closed(e.edge_idx) {
                         continue;
                     }
-                    if e.is_target_dead_end
+                    if e.is_target_dead_end()
                         && e.target_id != ctx.target_id1
                         && e.target_id != ctx.target_id2
                         && !ctx.protected_nodes.contains(&e.target_id)
                     {
                         continue;
                     }
-                    if e.desc_id != NO_DESC
-                        && get_way_cost(&ctx.costs.way_costs, e.desc_id, e.is_reverse)
+                    let desc_id = e.desc_id();
+                    if desc_id != NO_DESC
+                        && get_way_cost(&ctx.costs.way_costs, desc_id, e.is_reverse())
                             .is_none_or(|wc| wc.costfactor > 9998.0)
                     {
                         continue;
                     }
-                    if !in_cost_bound(e.target_lon, e.target_lat) {
+                    let t_pos = e.target_pos();
+                    if !in_cost_bound(t_pos.lon, t_pos.lat) {
                         continue;
                     }
                     let t_id = e.target_id;
@@ -156,7 +158,8 @@ impl<'a> SearchPassState<'a> {
                 }
             } else if let Some(edges) = ctx.graph.edges.get(&u_id) {
                 for e in edges {
-                    if !in_cost_bound(e.target_lon, e.target_lat) {
+                    let t_pos = e.target_pos();
+                    if !in_cost_bound(t_pos.lon, t_pos.lat) {
                         continue;
                     }
                     let t_id = e.target_id;
@@ -309,14 +312,6 @@ impl<'a> SearchPassState<'a> {
             }
         }
 
-        let edge_states_free = &mut self.edge_states_free;
-        self.edge_heads.retain(|edge_idx, &mut entry_idx| {
-            if live_edge_idxs.contains(edge_idx) {
-                true
-            } else {
-                edge_states_free.push(entry_idx);
-                false
-            }
-        });
+        self.edge_table.retain_open_edges(&live_edge_idxs);
     }
 }

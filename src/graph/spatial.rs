@@ -46,6 +46,7 @@ pub const SCALE_CACHE_INCREMENT: i32 = 100000;
 /// Lookups are then simple O(1) array accesses by `ilat / 100_000`.
 static SCALE_CACHE: OnceLock<[[f64; 2]; SCALE_CACHE_LENGTH]> = OnceLock::new();
 
+#[inline(always)]
 fn get_scale_cache() -> &'static [[f64; 2]; SCALE_CACHE_LENGTH] {
     SCALE_CACHE.get_or_init(|| {
         let mut cache = [[0.0; 2]; SCALE_CACHE_LENGTH];
@@ -119,10 +120,10 @@ pub fn elevation_to_selev(elev_m: f64) -> i16 {
 }
 
 /// Returns `[kx, ky]` distance multipliers (meters per microdegree) for given `ilat`.
-#[inline]
+#[inline(always)]
 pub fn get_lon_lat_to_meter_scales(ilat: i32) -> [f64; 2] {
     let cache = get_scale_cache();
-    let idx = (ilat / SCALE_CACHE_INCREMENT) as usize;
+    let idx = (ilat.max(0) as u32 / (SCALE_CACHE_INCREMENT as u32)) as usize;
     if idx < SCALE_CACHE_LENGTH {
         cache[idx]
     } else {
@@ -131,7 +132,7 @@ pub fn get_lon_lat_to_meter_scales(ilat: i32) -> [f64; 2] {
 }
 
 /// Geodesic distance in meters between two points `p1` and `p2`.
-#[inline]
+#[inline(always)]
 pub fn distance(p1: Point2D, p2: Point2D) -> Distance {
     let kxky = get_lon_lat_to_meter_scales((p1.lat + p2.lat) >> 1);
     let dlon = (p1.lon - p2.lon) as f64 * kxky[0];
