@@ -216,8 +216,10 @@ impl StdPathCalculator {
     /// Core turn + elevation hysteresis + slope-weighted cost calculation shared by
     /// both hot A* search and detailed track re-evaluation.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn eval_section_core(
-        state: &mut PathState,
+        ehbd: &mut i32,
+        ehbu: &mut i32,
         way_cost: &WayCostResult,
         elev_cfg: &ElevationConfig,
         dist: Distance,
@@ -236,14 +238,13 @@ impl StdPathCalculator {
         };
 
         // 2. Elevation penalty with hysteresis buffers (matching Java `int += float` semantics)
-        state.ehbd = (state.ehbd as f32
+        *ehbd = (*ehbd as f32
             + (delta_h_micros.saturating_neg() as f32 - dist_f * way_cost.downhillcutoff_f))
             as i32;
-        state.ehbu =
-            (state.ehbu as f32 + (delta_h_micros as f32 - dist_f * way_cost.uphillcutoff_f)) as i32;
+        *ehbu = (*ehbu as f32 + (delta_h_micros as f32 - dist_f * way_cost.uphillcutoff_f)) as i32;
 
         let (downweight, elev_cost_down) = Self::eval_hysteresis_buffer(
-            &mut state.ehbd,
+            ehbd,
             dist_int,
             dist_f,
             way_cost.downhillmaxslope_f,
@@ -252,7 +253,7 @@ impl StdPathCalculator {
             elev_cfg,
         );
         let (upweight, elev_cost_up) = Self::eval_hysteresis_buffer(
-            &mut state.ehbu,
+            ehbu,
             dist_int,
             dist_f,
             way_cost.uphillmaxslope_f,
@@ -282,7 +283,8 @@ impl StdPathCalculator {
         input: &SectionInput,
     ) -> SectionCost {
         let (section_cost, turn_cost, total_elev_cost, costfactor) = Self::eval_section_core(
-            state,
+            &mut state.ehbd,
+            &mut state.ehbu,
             way_cost,
             elev_cfg,
             input.dist,
@@ -329,8 +331,10 @@ impl StdPathCalculator {
 
     /// Hot A* search entry point returning only integer section cost (omits kinematics and packaging).
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub fn process_section_search(
-        state: &mut PathState,
+        ehbd: &mut i32,
+        ehbu: &mut i32,
         way_cost: &WayCostResult,
         elev_cfg: &ElevationConfig,
         dist: Distance,
@@ -339,7 +343,8 @@ impl StdPathCalculator {
         crossing_penalty: i32,
     ) -> Cost {
         let (section_cost, _, _, _) = Self::eval_section_core(
-            state,
+            ehbd,
+            ehbu,
             way_cost,
             elev_cfg,
             dist,

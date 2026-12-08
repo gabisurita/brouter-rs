@@ -417,7 +417,7 @@ impl AStarRouter {
                         let (speed, energy) = kinematic_cfg.compute_speed_and_energy(
                             seg_d,
                             incline,
-                            step.maxspeed as f64 / 3.6,
+                            step_way_cost.map_or(0.0, |wc| wc.maxspeed) as f64 / 3.6,
                         );
                         let dt = (seg_d / speed) as f32;
                         cum_time += dt;

@@ -27,12 +27,13 @@ use crate::routing::slicing::{
     slice_between_crosspoints, slice_from_crosspoint, slice_to_crosspoint,
 };
 use crate::routing::state::{
-    CandidateState, EdgeTable, FastHashMap, HeapItem, HistoryStep, NodePool, QuadHeap, SearchNode,
-    SearchTrack, TrackStep,
+    CandidateState, CarNodeState, EdgeTable, FastHashMap, HeapItem, HistoryStep, NodePool,
+    QuadHeap, SearchNode, SearchTrack, TrackStep,
 };
 use crate::types::{NodeId, Point2D, Point3D};
 
 impl AStarRouter {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn search_pass<'a>(
         &self,
         graph: &mut GraphRef<'_>,
@@ -41,11 +42,12 @@ impl AStarRouter {
         configs: &PassConfigs<'a>,
         params: &SearchPassParams<'a>,
         limits: &SearchLimits<'a>,
+        edge_table: &mut EdgeTable,
     ) -> Result<SearchTrack, BrouterError> {
         let mut ctx = SearchPassContext::new(graph, lookups, profile, configs, params);
 
-        let total_edges = ctx.graph.total_edges;
-        let mut state = SearchPassState::new(&ctx, profile, *limits, total_edges);
+        edge_table.reset(ctx.graph.total_edges);
+        let mut state = SearchPassState::new(&ctx, profile, *limits, edge_table);
         state.check_abort()?;
         state.seed_pass(&ctx)?;
         state.run_search(&mut ctx)?;
@@ -84,6 +86,17 @@ pub(super) struct SearchPassContext<'a, 'g, 'r> {
 }
 
 impl<'a, 'g, 'r> SearchPassContext<'a, 'g, 'r> {
+    #[inline(always)]
+    fn way_divisors(&self, way_idx: u32) -> (i32, i32) {
+        if self.car_kinematic.is_some() {
+            (-1, 0)
+        } else if let Some(wc) = self.costs.way_costs.get(way_idx as usize) {
+            (wc.downhillcostdiv, wc.uphillcostdiv)
+        } else {
+            (0, 0)
+        }
+    }
+
     #[inline(always)]
     fn routing_configs(&self) -> RoutingConfigs<'_> {
         RoutingConfigs {
@@ -163,13 +176,14 @@ impl<'a, 'g, 'r> SearchPassContext<'a, 'g, 'r> {
 }
 
 /// Mutable search state for a single A* search pass.
-pub(super) struct SearchPassState<'a> {
+pub(super) struct SearchPassState<'a, 'e> {
     pub(super) evaluator: ProfileEvaluator<'a>,
     pub(super) open_set: QuadHeap,
     pub(super) node_pool: NodePool,
-    pub(super) edge_table: EdgeTable,
+    pub(super) edge_table: &'e mut EdgeTable,
     pub(super) history: Vec<HistoryStep>,
     pub(super) history_free: Vec<u32>,
+    pub(super) root_from_nodes: Vec<(u32, NodeId)>,
     pub(super) next_history_gc: usize,
     pub(super) sliced_map: FastHashMap<u32, Vec<Point3D>>,
     pub(super) poly_buf: Vec<Point3D>,
@@ -190,27 +204,28 @@ pub(super) struct SearchPassState<'a> {
 #[cfg(target_arch = "wasm32")]
 const HISTORY_GC_MIN_THRESHOLD: usize = 65_536;
 
-// On native desktop/server targets, HistoryStep is 32 bytes; a 4M-step threshold (~128 MiB)
+// On native desktop/server targets, HistoryStep is 24 bytes; a 4M-step threshold (~96 MiB)
 // avoids repeated full mark-and-sweep passes on long routes while still bounding extreme searches.
 #[cfg(not(target_arch = "wasm32"))]
 const HISTORY_GC_MIN_THRESHOLD: usize = 4_194_304;
 
-impl<'a> SearchPassState<'a> {
+impl<'a, 'e> SearchPassState<'a, 'e> {
     pub(super) fn new(
         ctx: &SearchPassContext<'a, '_, '_>,
         profile: &'a Profile,
         limits: SearchLimits<'a>,
-        total_edges: usize,
+        edge_table: &'e mut EdgeTable,
     ) -> Self {
         let heap_cap = limits.heap_cap;
         let init_history_cap = heap_cap.clamp(4_096, 65_536);
         Self {
             evaluator: ProfileEvaluator::new(profile, &ctx.lookups.way, &ctx.lookups.node),
             open_set: QuadHeap::with_capacity(heap_cap),
-            node_pool: NodePool::with_capacity(heap_cap),
-            edge_table: EdgeTable::new(total_edges, heap_cap),
+            node_pool: NodePool::with_capacity(heap_cap, ctx.car_kinematic.is_some()),
+            edge_table,
             history: Vec::with_capacity(init_history_cap),
             history_free: Vec::new(),
+            root_from_nodes: Vec::with_capacity(4),
             next_history_gc: HISTORY_GC_MIN_THRESHOLD,
             sliced_map: FastHashMap::default(),
             poly_buf: Vec::with_capacity(64),
@@ -253,6 +268,31 @@ impl<'a> SearchPassState<'a> {
             self.history.push(step);
             idx
         }
+    }
+
+    #[inline(always)]
+    fn alloc_root_history(&mut self, step: HistoryStep, from_node_id: NodeId) -> u32 {
+        let idx = self.alloc_history(step);
+        if from_node_id != 0 {
+            self.root_from_nodes.push((idx, from_node_id));
+        }
+        idx
+    }
+
+    #[inline(always)]
+    fn push_search_node(
+        &mut self,
+        has_car: bool,
+        priority: u32,
+        node: SearchNode,
+        car_state: CarNodeState,
+    ) {
+        let node_idx = if has_car {
+            self.node_pool.alloc_with_car(node, car_state)
+        } else {
+            self.node_pool.alloc(node)
+        };
+        self.open_set.push(HeapItem { priority, node_idx });
     }
 
     /// Marks all `HistoryStep` chains reachable from active open-set nodes, edge candidate states,
@@ -421,47 +461,41 @@ impl<'a> SearchPassState<'a> {
                                     .saturating_add(ref_penalty);
                                 if cost < self.final_cost {
                                     self.final_cost = cost;
-                                    let h_idx = self.alloc_history(HistoryStep {
-                                        node_id: 0,
-                                        from_node_id: s_id,
-                                        cost,
-                                        global_edge_idx: edge.edge_idx,
-                                        edge_idx: edge_idx as u16,
-                                        maxspeed: way_cost.maxspeed,
-                                        prev_idx: u32::MAX,
-                                    });
+                                    let h_idx = self.alloc_root_history(
+                                        HistoryStep {
+                                            node_id: 0,
+                                            cost,
+                                            global_edge_idx: edge.edge_idx,
+                                            edge_idx: edge_idx as u16,
+                                            prev_idx: u32::MAX,
+                                        },
+                                        s_id,
+                                    );
                                     self.sliced_map.insert(h_idx, sliced.clone());
-                                    let node_idx = self.node_pool.alloc(SearchNode {
-                                        node_id: 0,
-                                        from_node_id: s_id,
-                                        ilon: ctx.target_mwp.crosspoint.lon,
-                                        ilat: ctx.target_mwp.crosspoint.lat,
+                                    self.push_search_node(
+                                        ctx.car_kinematic.is_some(),
                                         cost,
-                                        air_dist: 0,
-                                        priority: cost,
-                                        path_state,
-                                        prev_lon: sliced[0].lon,
-                                        prev_lat: sliced[0].lat,
-                                        priority_classifier: 0,
-                                        down_div: 0,
-                                        up_div: 0,
-                                        history_idx: h_idx,
-                                        selev: 0,
-                                        path_selev,
-                                        last_classifier: 0,
-                                        in_destination: false,
-                                        can_leave_destination: false,
-                                        has_tr: false,
-                                        edge_idx: edge.edge_idx,
-                                        rev_edge_idx: edge.rev_edge_idx,
-                                        out_edges_start: 0,
-                                        out_edges_count: 0,
-                                        node_desc_id: NO_DESC,
-                                    });
-                                    self.open_set.push(HeapItem {
-                                        priority: cost,
-                                        node_idx,
-                                    });
+                                        SearchNode {
+                                            from_node_id: s_id,
+                                            ilon: ctx.target_mwp.crosspoint.lon,
+                                            ilat: ctx.target_mwp.crosspoint.lat,
+                                            prev_lon: sliced[0].lon,
+                                            prev_lat: sliced[0].lat,
+                                            cost,
+                                            edge_idx: edge.edge_idx,
+                                            rev_edge_idx: edge.rev_edge_idx,
+                                            history_idx: h_idx,
+                                            ehbd: path_state.ehbd,
+                                            ehbu: path_state.ehbu,
+                                            way_idx: u32::MAX,
+                                            path_selev,
+                                            flags: SearchNode::pack_flags(
+                                                false, false, false, true,
+                                            ),
+                                            ..Default::default()
+                                        },
+                                        CarNodeState::from_path_state(&path_state),
+                                    );
                                     self.best_target_history = Some(h_idx);
                                 }
                             }
@@ -480,47 +514,41 @@ impl<'a> SearchPassState<'a> {
                 );
                 let priority = (air_dist * ctx.air_distance_factor) as u32;
 
-                let h_idx = self.alloc_history(HistoryStep {
-                    node_id: ctx.start_id1,
-                    from_node_id: 0,
-                    cost: 0,
-                    global_edge_idx: u32::MAX,
-                    edge_idx: 0,
-                    maxspeed: 0.0,
-                    prev_idx: u32::MAX,
-                });
+                let h_idx = self.alloc_root_history(
+                    HistoryStep {
+                        node_id: ctx.start_id1,
+                        cost: 0,
+                        global_edge_idx: u32::MAX,
+                        edge_idx: 0,
+                        prev_idx: u32::MAX,
+                    },
+                    0,
+                );
                 self.sliced_map
                     .insert(h_idx, vec![Point3D::new(node.ilon, node.ilat, node.selev)]);
 
                 let (out_start, out_count) = ctx.graph.get_node_edge_slice(ctx.start_id1);
-                let node_idx = self.node_pool.alloc(SearchNode {
-                    node_id: ctx.start_id1,
-                    from_node_id: 0,
-                    ilon: node.ilon,
-                    ilat: node.ilat,
-                    cost: 0,
-                    air_dist: air_dist as u32,
+                self.push_search_node(
+                    ctx.car_kinematic.is_some(),
                     priority,
-                    path_state: PathState::default(),
-                    prev_lon: node.ilon,
-                    prev_lat: node.ilat,
-                    priority_classifier: 0,
-                    down_div: 0,
-                    up_div: 0,
-                    history_idx: h_idx,
-                    selev: node.selev,
-                    path_selev: node.selev,
-                    last_classifier: 0,
-                    in_destination: false,
-                    can_leave_destination: false,
-                    has_tr: node.has_tr,
-                    edge_idx: u32::MAX,
-                    rev_edge_idx: u32::MAX,
-                    out_edges_start: out_start,
-                    out_edges_count: out_count,
-                    node_desc_id: node.node_desc_id,
-                });
-                self.open_set.push(HeapItem { priority, node_idx });
+                    SearchNode {
+                        ilon: node.ilon,
+                        ilat: node.ilat,
+                        prev_lon: node.ilon,
+                        prev_lat: node.ilat,
+                        edge_idx: u32::MAX,
+                        rev_edge_idx: u32::MAX,
+                        out_edges_start: out_start,
+                        history_idx: h_idx,
+                        way_idx: u32::MAX,
+                        out_edges_count: out_count,
+                        selev: node.selev,
+                        path_selev: node.selev,
+                        flags: SearchNode::pack_flags(false, false, node.has_tr, false),
+                        ..Default::default()
+                    },
+                    CarNodeState::default(),
+                );
             }
         } else {
             for &(s_id, t_id, s_node_pt, t_node_pt) in &[
@@ -668,20 +696,16 @@ impl<'a> SearchPassState<'a> {
                             let priority = total_cost
                                 .saturating_add((air_dist * ctx.air_distance_factor) as u32);
 
-                            let (down_div, up_div) = if ctx.car_kinematic.is_some() {
-                                (-1, 0)
-                            } else {
-                                StdPathCalculator::cost_divisors(way_cost)
-                            };
-                            let h_idx = self.alloc_history(HistoryStep {
-                                node_id: t_id,
-                                from_node_id: s_id,
-                                cost: total_cost,
-                                global_edge_idx: edge.edge_idx,
-                                edge_idx: edge_idx as u16,
-                                maxspeed: way_cost.maxspeed,
-                                prev_idx: u32::MAX,
-                            });
+                            let h_idx = self.alloc_root_history(
+                                HistoryStep {
+                                    node_id: t_id,
+                                    cost: total_cost,
+                                    global_edge_idx: edge.edge_idx,
+                                    edge_idx: edge_idx as u16,
+                                    prev_idx: u32::MAX,
+                                },
+                                s_id,
+                            );
                             self.sliced_map.insert(h_idx, sliced);
 
                             let in_destination = (way_cost.classifiermask & 64) != 0;
@@ -692,34 +716,36 @@ impl<'a> SearchPassState<'a> {
                                     (edge.target_edges_start, edge.target_edges_count)
                                 };
 
-                            let node_idx = self.node_pool.alloc(SearchNode {
-                                node_id: t_id,
-                                from_node_id: s_id,
-                                ilon: t_node_pt.lon,
-                                ilat: t_node_pt.lat,
-                                cost: total_cost,
-                                air_dist: air_dist as u32,
+                            self.push_search_node(
+                                ctx.car_kinematic.is_some(),
                                 priority,
-                                path_state,
-                                prev_lon: penultimate_pt.lon,
-                                prev_lat: penultimate_pt.lat,
-                                priority_classifier: way_cost.priorityclassifier,
-                                down_div,
-                                up_div,
-                                history_idx: h_idx,
-                                selev: t_elev,
-                                path_selev,
-                                last_classifier: way_cost.initialclassifier,
-                                in_destination,
-                                can_leave_destination: in_destination,
-                                has_tr: edge.has_target_tr(),
-                                edge_idx: u32::MAX,
-                                rev_edge_idx: u32::MAX,
-                                out_edges_start,
-                                out_edges_count,
-                                node_desc_id: edge.target_node_desc_id,
-                            });
-                            self.open_set.push(HeapItem { priority, node_idx });
+                                SearchNode {
+                                    from_node_id: s_id,
+                                    ilon: t_node_pt.lon,
+                                    ilat: t_node_pt.lat,
+                                    prev_lon: penultimate_pt.lon,
+                                    prev_lat: penultimate_pt.lat,
+                                    cost: total_cost,
+                                    edge_idx: u32::MAX,
+                                    rev_edge_idx: u32::MAX,
+                                    out_edges_start,
+                                    history_idx: h_idx,
+                                    ehbd: path_state.ehbd,
+                                    ehbu: path_state.ehbu,
+                                    way_idx: edge.way_idx() as u32,
+                                    out_edges_count,
+                                    selev: t_elev,
+                                    path_selev,
+                                    last_classifier: way_cost.initialclassifier,
+                                    flags: SearchNode::pack_flags(
+                                        in_destination,
+                                        in_destination,
+                                        edge.has_target_tr(),
+                                        false,
+                                    ),
+                                },
+                                CarNodeState::from_path_state(&path_state),
+                            );
                         }
                     }
                 }
@@ -736,47 +762,41 @@ impl<'a> SearchPassState<'a> {
                     );
                     let priority = (air_dist * ctx.air_distance_factor) as u32;
 
-                    let h_idx = self.alloc_history(HistoryStep {
-                        node_id: s_id,
-                        from_node_id: 0,
-                        cost: 0,
-                        global_edge_idx: u32::MAX,
-                        edge_idx: 0,
-                        maxspeed: 0.0,
-                        prev_idx: u32::MAX,
-                    });
+                    let h_idx = self.alloc_root_history(
+                        HistoryStep {
+                            node_id: s_id,
+                            cost: 0,
+                            global_edge_idx: u32::MAX,
+                            edge_idx: 0,
+                            prev_idx: u32::MAX,
+                        },
+                        0,
+                    );
                     self.sliced_map
                         .insert(h_idx, vec![Point3D::new(node.ilon, node.ilat, node.selev)]);
 
                     let (out_start, out_count) = ctx.graph.get_node_edge_slice(s_id);
-                    let node_idx = self.node_pool.alloc(SearchNode {
-                        node_id: s_id,
-                        from_node_id: 0,
-                        ilon: node.ilon,
-                        ilat: node.ilat,
-                        cost: 0,
-                        air_dist: air_dist as u32,
+                    self.push_search_node(
+                        ctx.car_kinematic.is_some(),
                         priority,
-                        path_state: PathState::default(),
-                        prev_lon: node.ilon,
-                        prev_lat: node.ilat,
-                        priority_classifier: 0,
-                        down_div: 0,
-                        up_div: 0,
-                        history_idx: h_idx,
-                        selev: node.selev,
-                        path_selev: node.selev,
-                        last_classifier: 0,
-                        in_destination: false,
-                        can_leave_destination: false,
-                        has_tr: node.has_tr,
-                        edge_idx: u32::MAX,
-                        rev_edge_idx: u32::MAX,
-                        out_edges_start: out_start,
-                        out_edges_count: out_count,
-                        node_desc_id: node.node_desc_id,
-                    });
-                    self.open_set.push(HeapItem { priority, node_idx });
+                        SearchNode {
+                            ilon: node.ilon,
+                            ilat: node.ilat,
+                            prev_lon: node.ilon,
+                            prev_lat: node.ilat,
+                            edge_idx: u32::MAX,
+                            rev_edge_idx: u32::MAX,
+                            out_edges_start: out_start,
+                            history_idx: h_idx,
+                            way_idx: u32::MAX,
+                            out_edges_count: out_count,
+                            selev: node.selev,
+                            path_selev: node.selev,
+                            flags: SearchNode::pack_flags(false, false, node.has_tr, false),
+                            ..Default::default()
+                        },
+                        CarNodeState::default(),
+                    );
                 }
             }
         }
@@ -809,7 +829,7 @@ impl<'a> SearchPassState<'a> {
         let prev_edges = graph_mut.total_edges;
         let prev_descs = graph_mut.descriptions.len();
         let prev_node_descs = graph_mut.node_descriptions.len();
-        let (out_start, out_count) = graph_mut.ensure_node_finalized(curr.node_id);
+        let (out_start, out_count) = graph_mut.ensure_node_finalized(curr.node_id());
         curr.out_edges_start = out_start;
         curr.out_edges_count = out_count;
         if curr.edge_idx != u32::MAX {
@@ -861,7 +881,11 @@ impl<'a> SearchPassState<'a> {
             let Some(item) = self.open_set.pop() else {
                 break;
             };
-            let mut curr = self.node_pool.free(item.node_idx);
+            let (mut curr, curr_car) = if ctx.car_kinematic.is_some() {
+                self.node_pool.free_with_car(item.node_idx)
+            } else {
+                (self.node_pool.free(item.node_idx), CarNodeState::default())
+            };
             self.nodes_popped += 1;
             if let Some(limit) = effective_max_nodes {
                 if self.nodes_popped > limit {
@@ -881,19 +905,23 @@ impl<'a> SearchPassState<'a> {
             {
                 return Err(BrouterError::Timeout);
             }
-            if curr.node_id == 0 {
+            if curr.is_target() {
                 self.final_cost = curr.cost;
                 self.best_target_history = Some(curr.history_idx);
                 break;
             }
-            if curr.priority >= self.final_cost {
+            if item.priority >= self.final_cost {
                 break;
             }
             if let Some(max_cost) = self.max_cost_limit {
                 if ctx.air_distance_factor == 0.0 && curr.cost >= max_cost {
                     break;
                 }
-                if curr.cost.saturating_add(curr.air_dist) > max_cost {
+                let air_dist = distance(
+                    Point2D::new(curr.ilon, curr.ilat),
+                    ctx.target_mwp.crosspoint,
+                ) as u32;
+                if curr.cost.saturating_add(air_dist) > max_cost {
                     continue;
                 }
             }
@@ -903,10 +931,9 @@ impl<'a> SearchPassState<'a> {
                 && !self.edge_table.pop_check_and_close(
                     curr.edge_idx,
                     curr.cost,
-                    curr.path_state.ehbd,
-                    curr.path_state.ehbu,
-                    curr.down_div,
-                    curr.up_div,
+                    curr.ehbd,
+                    curr.ehbu,
+                    || ctx.way_divisors(curr.way_idx),
                     ctx.car_kinematic.is_none(),
                     &mut cands_buf,
                 )
@@ -921,14 +948,14 @@ impl<'a> SearchPassState<'a> {
                 self.edge_table.close_if_untouched(curr.rev_edge_idx);
             }
 
+            let curr_node_id = crate::graph::node::make_node_id(curr.ilon, curr.ilat);
+
             // Pop cost-cutting with elevation correction
             if let Some(guide) = ctx.cost_cutting {
-                if let Some(p0_link_cost) = guide.get_cost(curr.from_node_id, curr.node_id) {
+                if let Some(p0_link_cost) = guide.get_cost(curr.from_node_id, curr_node_id) {
+                    let (down_div, up_div) = ctx.way_divisors(curr.way_idx);
                     let elev_corr = StdPathCalculator::elevation_correction(
-                        curr.path_state.ehbd,
-                        curr.path_state.ehbu,
-                        curr.down_div,
-                        curr.up_div,
+                        curr.ehbd, curr.ehbu, down_div, up_div,
                     );
                     let remaining_p0 = guide.pass0_total_cost.saturating_sub(p0_link_cost);
                     let cost_estimate = curr
@@ -945,7 +972,7 @@ impl<'a> SearchPassState<'a> {
 
             // Standalone target node check
             if ctx.target_id1 == ctx.target_id2
-                && curr.node_id == ctx.target_id1
+                && curr_node_id == ctx.target_id1
                 && curr.cost < self.final_cost
             {
                 self.final_cost = curr.cost;
@@ -962,29 +989,38 @@ impl<'a> SearchPassState<'a> {
 
             // Check if curr node has turn restrictions (only if profile considers TRs and not start node)
             let curr_trs: &[DecodedTurnRestriction] =
-                if ctx.consider_tr && curr.has_tr && curr.from_node_id != 0 {
+                if ctx.consider_tr && curr.has_tr() && curr.from_node_id != 0 {
                     ctx.graph
                         .turn_restrictions
-                        .get(&curr.node_id)
+                        .get(&curr_node_id)
                         .map(|v| v.as_slice())
                         .unwrap_or(&[])
                 } else {
                     &[]
                 };
 
+            let curr_prio = if ctx.crossing_cfg.consider_crossing || ctx.car_kinematic.is_some() {
+                ctx.costs
+                    .way_costs
+                    .get(curr.way_idx as usize)
+                    .map_or(0, |w| w.priorityclassifier)
+            } else {
+                0
+            };
+
             // Check if curr node has estimated_crossing_class (only if crossing evaluation is active)
             let crossing_class = if ctx.crossing_cfg.consider_crossing
-                && curr.node_desc_id != NO_DESC
-                && curr.priority_classifier >= ctx.crossing_cfg.crossing_prio_h
+                && curr_prio >= ctx.crossing_cfg.crossing_prio_h
             {
-                if let Some(nc) =
-                    get_node_cost(&ctx.costs.node_costs, curr.node_desc_id, false, false)
-                {
-                    if nc.crossing_class > 0 {
-                        Some(nc.crossing_class)
-                    } else {
-                        None
-                    }
+                let node_desc_id = ctx
+                    .graph
+                    .nodes
+                    .get(&curr_node_id)
+                    .map_or(NO_DESC, |n| n.node_desc_id);
+                if node_desc_id != NO_DESC {
+                    get_node_cost(&ctx.costs.node_costs, node_desc_id, false, false)
+                        .filter(|nc| nc.crossing_class > 0)
+                        .map(|nc| nc.crossing_class)
                 } else {
                     None
                 }
@@ -1030,14 +1066,24 @@ impl<'a> SearchPassState<'a> {
                 }
             }
 
+            let flat_base = if ctx.graph.edge_idx_is_flat {
+                curr.out_edges_start
+            } else {
+                u32::MAX
+            };
             let way_blocked = ctx.costs.way_blocked.as_slice();
             for (edge_idx, edge) in edges.iter().enumerate() {
-                // 1. Prevent immediate backtrack / U-turn
+                // 1. Fast-skip closed edges via L2-resident 2-bit flag table BEFORE reading GraphEdge
+                if flat_base != u32::MAX && self.edge_table.is_closed(flat_base + edge_idx as u32) {
+                    continue;
+                }
+
+                // 2. Prevent immediate backtrack / U-turn
                 if curr.from_node_id != 0 && edge.target_id == curr.from_node_id {
                     continue;
                 }
 
-                // 2. Fast-skip dead-end neighbors that cannot reach the destination
+                // 3. Fast-skip dead-end neighbors that cannot reach the destination
                 if edge.is_target_dead_end()
                     && edge.target_id != ctx.target_id1
                     && edge.target_id != ctx.target_id2
@@ -1046,12 +1092,15 @@ impl<'a> SearchPassState<'a> {
                     continue;
                 }
 
-                // 3. Fast-skip closed edges using L2-resident 2-bit flag table
-                if self.edge_table.is_closed(edge.edge_idx) {
+                // 4. Closed-edge check for compacted lazy graphs where edge_idx != flat_idx
+                if flat_base == u32::MAX && self.edge_table.is_closed(edge.edge_idx) {
                     continue;
                 }
+                debug_assert!(
+                    flat_base == u32::MAX || edge.edge_idx == flat_base + edge_idx as u32
+                );
 
-                // 4. Fast-skip absent/blocked ways using 1-byte table before touching WayCostResult
+                // 5. Fast-skip absent/blocked ways using 1-byte table before touching WayCostResult
                 let way_idx = edge.way_idx();
                 if way_idx >= way_blocked.len() || way_blocked[way_idx] != 0 {
                     continue;
@@ -1060,6 +1109,9 @@ impl<'a> SearchPassState<'a> {
                 self.relax_edge(
                     ctx,
                     &curr,
+                    curr_node_id,
+                    curr_prio,
+                    curr_car,
                     &cands_buf,
                     &pre_paths_buf,
                     edge_idx,
@@ -1080,6 +1132,9 @@ impl<'a> SearchPassState<'a> {
         &mut self,
         ctx: &SearchPassContext,
         curr: &SearchNode,
+        curr_node_id: NodeId,
+        curr_prio: i32,
+        curr_car: CarNodeState,
         extra_cands: &[CandidateState],
         pre_paths: &[KinematicPrePath],
         edge_idx: usize,
@@ -1105,8 +1160,8 @@ impl<'a> SearchPassState<'a> {
         }
 
         let is_destination = (way_cost.classifiermask & 64) != 0;
-        let mut new_destination = curr.in_destination;
-        let mut can_leave = curr.can_leave_destination;
+        let mut new_destination = curr.in_destination();
+        let mut can_leave = curr.can_leave_destination();
         if curr.from_node_id == 0 {
             new_destination = is_destination;
             can_leave = is_destination;
@@ -1142,14 +1197,16 @@ impl<'a> SearchPassState<'a> {
 
         let is_straight = edge.is_geometry_empty();
         let prev_pt = Point2D::new(curr.prev_lon, curr.prev_lat);
-        let is_target_link = (curr.node_id == ctx.target_id1 && edge.target_id == ctx.target_id2)
-            || (curr.node_id == ctx.target_id2 && edge.target_id == ctx.target_id1);
+        let is_target_link = (curr_node_id == ctx.target_id1 && edge.target_id == ctx.target_id2)
+            || (curr_node_id == ctx.target_id2 && edge.target_id == ctx.target_id1);
         let use_fast_search = !is_target_link && ctx.car_kinematic.is_none();
 
         let s_pt = Point3D::new(curr.ilon, curr.ilat, curr.selev);
         let t_pt = Point3D::new(target_pos.lon, target_pos.lat, t_elev);
 
-        let mut path_state = curr.path_state;
+        let mut ehbd = curr.ehbd;
+        let mut ehbu = curr.ehbu;
+        let mut car_state = curr_car;
         let mut path_selev = curr.path_selev;
         let mut chosen_history_idx = curr.history_idx;
         let seg_dist_straight = if is_straight {
@@ -1170,7 +1227,7 @@ impl<'a> SearchPassState<'a> {
             elev_cfg: ctx.elev_cfg,
             crossing_cfg: &ctx.crossing_cfg,
             crossing_class,
-            old_prio: curr.priority_classifier,
+            old_prio: curr_prio,
             prev_point: prev_pt,
             nogos: ctx.nogos,
             curr_trs,
@@ -1201,7 +1258,8 @@ impl<'a> SearchPassState<'a> {
                 };
                 let cost = search_ctx.process_straight(
                     seg_dist_straight,
-                    &mut path_state,
+                    &mut ehbd,
+                    &mut ehbu,
                     &mut path_selev,
                 );
                 (nogo_cost, cost, seg_dist_straight, s_pt.to_2d())
@@ -1210,7 +1268,8 @@ impl<'a> SearchPassState<'a> {
                 let Some((cost, dist, nogo_cost, penult)) = search_ctx.process_curved(
                     geom,
                     edge.is_reverse(),
-                    &mut path_state,
+                    &mut ehbd,
+                    &mut ehbu,
                     &mut path_selev,
                     &mut self.poly_buf,
                 ) else {
@@ -1273,11 +1332,11 @@ impl<'a> SearchPassState<'a> {
                         added_cost: nogo_cost,
                     } = check_polyline_against_nogos(&sliced, ctx.nogos)
                     {
-                        let mut target_state = curr.path_state;
+                        let mut target_state = curr_car.to_path_state(curr.ehbd, curr.ehbu);
                         let mut target_selev = curr.path_selev;
                         let edge_ctx = EdgeContext {
                             crossing_class,
-                            old_prio: curr.priority_classifier,
+                            old_prio: curr_prio,
                             prev_point: prev_pt,
                             is_start: false,
                             is_detail: false,
@@ -1356,45 +1415,34 @@ impl<'a> SearchPassState<'a> {
                                 self.final_cost = target_cost;
                                 let h_idx = self.alloc_history(HistoryStep {
                                     node_id: 0,
-                                    from_node_id: curr.node_id,
                                     cost: target_cost,
                                     global_edge_idx: edge.edge_idx,
                                     edge_idx: edge_idx as u16,
-                                    maxspeed: way_cost.maxspeed,
                                     prev_idx: chosen_h_idx,
                                 });
                                 self.sliced_map.insert(h_idx, sliced);
-                                let node_idx = self.node_pool.alloc(SearchNode {
-                                    node_id: 0,
-                                    from_node_id: curr.node_id,
-                                    ilon: ctx.target_mwp.crosspoint.lon,
-                                    ilat: ctx.target_mwp.crosspoint.lat,
-                                    cost: target_cost,
-                                    air_dist: 0,
-                                    priority: target_cost,
-                                    path_state: target_state,
-                                    prev_lon: penultimate_pt.lon,
-                                    prev_lat: penultimate_pt.lat,
-                                    priority_classifier: curr.priority_classifier,
-                                    down_div: 0,
-                                    up_div: 0,
-                                    history_idx: h_idx,
-                                    selev: 0,
-                                    path_selev: target_selev,
-                                    last_classifier: 0,
-                                    in_destination: false,
-                                    can_leave_destination: false,
-                                    has_tr: false,
-                                    edge_idx: edge.edge_idx,
-                                    rev_edge_idx: edge.rev_edge_idx,
-                                    out_edges_start: 0,
-                                    out_edges_count: 0,
-                                    node_desc_id: NO_DESC,
-                                });
-                                self.open_set.push(HeapItem {
-                                    priority: target_cost,
-                                    node_idx,
-                                });
+                                self.push_search_node(
+                                    ctx.car_kinematic.is_some(),
+                                    target_cost,
+                                    SearchNode {
+                                        from_node_id: curr_node_id,
+                                        ilon: ctx.target_mwp.crosspoint.lon,
+                                        ilat: ctx.target_mwp.crosspoint.lat,
+                                        prev_lon: penultimate_pt.lon,
+                                        prev_lat: penultimate_pt.lat,
+                                        cost: target_cost,
+                                        edge_idx: edge.edge_idx,
+                                        rev_edge_idx: edge.rev_edge_idx,
+                                        history_idx: h_idx,
+                                        ehbd: target_state.ehbd,
+                                        ehbu: target_state.ehbu,
+                                        way_idx: curr.way_idx,
+                                        path_selev: target_selev,
+                                        flags: SearchNode::pack_flags(false, false, false, true),
+                                        ..Default::default()
+                                    },
+                                    CarNodeState::from_path_state(&target_state),
+                                );
                                 self.best_target_history = Some(h_idx);
                             }
                         }
@@ -1404,7 +1452,7 @@ impl<'a> SearchPassState<'a> {
 
             let edge_ctx = EdgeContext {
                 crossing_class,
-                old_prio: curr.priority_classifier,
+                old_prio: curr_prio,
                 prev_point: prev_pt,
                 is_start: false,
                 is_detail: false,
@@ -1421,6 +1469,7 @@ impl<'a> SearchPassState<'a> {
                 NogoCheckResult::Blocked => return,
                 NogoCheckResult::Pass { added_cost } => added_cost,
             };
+            let mut path_state = car_state.to_path_state(ehbd, ehbu);
             let (ec, ed, _, _, penult) = process_polyline(
                 poly,
                 &mut path_state,
@@ -1429,6 +1478,9 @@ impl<'a> SearchPassState<'a> {
                 &routing_cfgs,
                 &edge_ctx,
             );
+            ehbd = path_state.ehbd;
+            ehbu = path_state.ehbu;
+            car_state = CarNodeState::from_path_state(&path_state);
             (nc, ec, ed, penult)
         };
         if edge_cost == u32::MAX {
@@ -1461,11 +1513,8 @@ impl<'a> SearchPassState<'a> {
                     cand_dest = false;
                     cand_can_leave = false;
                 }
-                let mut cand_state = PathState {
-                    ehbd: cand.ehbd,
-                    ehbu: cand.ehbu,
-                    ..Default::default()
-                };
+                let mut cand_ehbd = cand.ehbd;
+                let mut cand_ehbu = cand.ehbu;
                 let mut cand_selev = cand.path_selev;
                 let cand_search_ctx = SearchEdgeCtx {
                     nogos: &[],
@@ -1476,7 +1525,8 @@ impl<'a> SearchPassState<'a> {
                     if is_straight {
                         cand_search_ctx.process_straight(
                             seg_dist_straight,
-                            &mut cand_state,
+                            &mut cand_ehbd,
+                            &mut cand_ehbu,
                             &mut cand_selev,
                         )
                     } else {
@@ -1484,7 +1534,8 @@ impl<'a> SearchPassState<'a> {
                         let Some((c, _, _, _)) = cand_search_ctx.process_curved(
                             geom,
                             edge.is_reverse(),
-                            &mut cand_state,
+                            &mut cand_ehbd,
+                            &mut cand_ehbu,
                             &mut cand_selev,
                             &mut self.poly_buf,
                         ) else {
@@ -1495,7 +1546,7 @@ impl<'a> SearchPassState<'a> {
                 } else {
                     let edge_ctx = EdgeContext {
                         crossing_class,
-                        old_prio: curr.priority_classifier,
+                        old_prio: curr_prio,
                         prev_point: prev_pt,
                         is_start: false,
                         is_detail: false,
@@ -1508,7 +1559,12 @@ impl<'a> SearchPassState<'a> {
                     } else {
                         &self.poly_buf
                     };
-                    process_polyline(
+                    let mut cand_state = PathState {
+                        ehbd: cand_ehbd,
+                        ehbu: cand_ehbu,
+                        ..Default::default()
+                    };
+                    let c = process_polyline(
                         poly,
                         &mut cand_state,
                         &mut cand_selev,
@@ -1516,7 +1572,10 @@ impl<'a> SearchPassState<'a> {
                         &routing_cfgs,
                         &edge_ctx,
                     )
-                    .0
+                    .0;
+                    cand_ehbd = cand_state.ehbd;
+                    cand_ehbu = cand_state.ehbu;
+                    c
                 };
                 if cand_edge_cost == u32::MAX {
                     continue;
@@ -1529,7 +1588,8 @@ impl<'a> SearchPassState<'a> {
                     best_combined = combined;
                     base_parent_cost = cand.cost;
                     edge_cost = cand_edge_cost;
-                    path_state = cand_state;
+                    ehbd = cand_ehbd;
+                    ehbu = cand_ehbu;
                     path_selev = cand_selev;
                     chosen_history_idx = cand.history_idx;
                     new_destination = cand_dest;
@@ -1543,9 +1603,8 @@ impl<'a> SearchPassState<'a> {
             .saturating_add(nogo_cost);
 
         if let Some(ref_nodes) = ctx.ref_nodes {
-            let source_id = curr.node_id;
             let target_id = edge.target_id;
-            if ref_nodes.contains(&source_id) && ref_nodes.contains(&target_id) {
+            if ref_nodes.contains(&curr_node_id) && ref_nodes.contains(&target_id) {
                 let reftrackcost = edge_dist.round().max(1.0) as u32;
                 edge_cost = edge_cost.saturating_add(reftrackcost);
             }
@@ -1616,7 +1675,7 @@ impl<'a> SearchPassState<'a> {
                     return; // blocked node
                 }
                 if let Some(car_model) = ctx.car_kinematic {
-                    car_model.cut_ekin(&mut path_state.ekin, (node_res.maxspeed as f64) / 3.6);
+                    car_model.cut_ekin(&mut car_state.ekin, (node_res.maxspeed as f64) / 3.6);
                 }
                 edge_cost = edge_cost.saturating_add(node_res.initialcost as u32);
             }
@@ -1626,17 +1685,13 @@ impl<'a> SearchPassState<'a> {
         let (down_div, up_div) = if ctx.car_kinematic.is_some() {
             (-1, 0)
         } else {
-            StdPathCalculator::cost_divisors(way_cost)
+            (way_cost.downhillcostdiv, way_cost.uphillcostdiv)
         };
 
         if let Some(guide) = ctx.cost_cutting {
-            if let Some(p0_link_cost) = guide.get_cost(curr.node_id, edge.target_id) {
-                let elev_corr = StdPathCalculator::elevation_correction(
-                    path_state.ehbd,
-                    path_state.ehbu,
-                    down_div,
-                    up_div,
-                );
+            if let Some(p0_link_cost) = guide.get_cost(curr_node_id, edge.target_id) {
+                let elev_corr =
+                    StdPathCalculator::elevation_correction(ehbd, ehbu, down_div, up_div);
                 let remaining_p0 = guide.pass0_total_cost.saturating_sub(p0_link_cost);
                 let cost_estimate = new_cost
                     .saturating_add(elev_corr)
@@ -1665,8 +1720,8 @@ impl<'a> SearchPassState<'a> {
         let edge_slot = self.edge_table.open_slot(edge.edge_idx);
         let mut new_cand = CandidateState::with_context(
             new_cost,
-            path_state.ehbd,
-            path_state.ehbu,
+            ehbd,
+            ehbu,
             u32::MAX,
             path_selev,
             new_destination,
@@ -1682,11 +1737,9 @@ impl<'a> SearchPassState<'a> {
 
         let h_idx = self.alloc_history(HistoryStep {
             node_id: edge.target_id,
-            from_node_id: curr.node_id,
             cost: new_cost,
             global_edge_idx: edge.edge_idx,
             edge_idx: edge_idx as u16,
-            maxspeed: way_cost.maxspeed,
             prev_idx: chosen_history_idx,
         });
         new_cand.history_idx = h_idx;
@@ -1694,38 +1747,44 @@ impl<'a> SearchPassState<'a> {
         self.edge_table
             .insert_at_slot(edge.edge_idx, edge_slot, new_cand, down_div, up_div);
 
-        let air_dist = air_dist_opt
-            .unwrap_or_else(|| spatial::distance(target_pos, ctx.target_mwp.crosspoint) as u32);
-        let priority = new_cost.saturating_add((air_dist as f64 * ctx.air_distance_factor) as u32);
+        let priority = if ctx.air_distance_factor == 0.0 {
+            new_cost
+        } else {
+            let air_dist = air_dist_opt
+                .unwrap_or_else(|| spatial::distance(target_pos, ctx.target_mwp.crosspoint) as u32);
+            new_cost.saturating_add((air_dist as f64 * ctx.air_distance_factor) as u32)
+        };
 
-        let node_idx = self.node_pool.alloc(SearchNode {
-            node_id: edge.target_id,
-            from_node_id: curr.node_id,
-            ilon: target_pos.lon,
-            ilat: target_pos.lat,
-            cost: new_cost,
-            air_dist,
+        self.push_search_node(
+            ctx.car_kinematic.is_some(),
             priority,
-            path_state,
-            prev_lon: penultimate_pt.lon,
-            prev_lat: penultimate_pt.lat,
-            priority_classifier: way_cost.priorityclassifier,
-            down_div,
-            up_div,
-            history_idx: h_idx,
-            selev: t_elev,
-            path_selev,
-            last_classifier: new_classifier,
-            in_destination: new_destination,
-            can_leave_destination: can_leave,
-            has_tr: edge.has_target_tr(),
-            edge_idx: edge.edge_idx,
-            rev_edge_idx: edge.rev_edge_idx,
-            out_edges_start: edge.target_edges_start,
-            out_edges_count: edge.target_edges_count,
-            node_desc_id: edge.target_node_desc_id,
-        });
-        self.open_set.push(HeapItem { priority, node_idx });
+            SearchNode {
+                from_node_id: curr_node_id,
+                ilon: target_pos.lon,
+                ilat: target_pos.lat,
+                prev_lon: penultimate_pt.lon,
+                prev_lat: penultimate_pt.lat,
+                cost: new_cost,
+                edge_idx: edge.edge_idx,
+                rev_edge_idx: edge.rev_edge_idx,
+                out_edges_start: edge.target_edges_start,
+                history_idx: h_idx,
+                ehbd,
+                ehbu,
+                way_idx: way_idx as u32,
+                out_edges_count: edge.target_edges_count,
+                selev: t_elev,
+                path_selev,
+                last_classifier: new_classifier,
+                flags: SearchNode::pack_flags(
+                    new_destination,
+                    can_leave,
+                    edge.has_target_tr(),
+                    false,
+                ),
+            },
+            car_state,
+        );
     }
 
     /// Reconstructs the winning route track by backtracking through search history.
@@ -1743,14 +1802,21 @@ impl<'a> SearchPassState<'a> {
         let mut curr_idx = target_h_idx;
         while curr_idx != u32::MAX {
             let h = self.history[curr_idx as usize];
+            let from_node_id = if h.prev_idx != u32::MAX {
+                self.history[h.prev_idx as usize].node_id
+            } else {
+                self.root_from_nodes
+                    .iter()
+                    .find(|&&(idx, _)| idx == curr_idx)
+                    .map_or(0, |&(_, id)| id)
+            };
             let sliced = self.sliced_map.get(&curr_idx).cloned();
             steps.push(TrackStep {
                 node_id: h.node_id,
-                from_node_id: h.from_node_id,
+                from_node_id,
                 cost: h.cost,
                 global_edge_idx: h.global_edge_idx,
                 edge_idx: h.edge_idx,
-                maxspeed: h.maxspeed,
                 sliced_points: sliced,
             });
             curr_idx = h.prev_idx;

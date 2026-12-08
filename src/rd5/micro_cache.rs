@@ -178,9 +178,20 @@ pub struct DecodedMicroCache {
 }
 
 impl DecodedMicroCache {
-    /// Decodes a MicroCache cell from its raw byte buffer.
+    /// Decodes a MicroCache cell from an owned raw byte buffer.
     pub fn decode(
         mut cell_bytes: Vec<u8>,
+        lon_idx: i32,
+        lat_idx: i32,
+        divisor: i32,
+        way_validator: Option<&dyn TagValueValidator>,
+    ) -> io::Result<Self> {
+        Self::decode_slice(&mut cell_bytes, lon_idx, lat_idx, divisor, way_validator)
+    }
+
+    /// Decodes a MicroCache cell from a mutable byte slice without allocating a per-cell copy.
+    pub fn decode_slice(
+        cell_bytes: &mut [u8],
         lon_idx: i32,
         lat_idx: i32,
         divisor: i32,
@@ -205,7 +216,7 @@ impl DecodedMicroCache {
         let cellsize = 1_000_000 / divisor;
         let max_bits = (asize - 4).saturating_mul(8);
 
-        let mut bc = StatCoderContext::new(&mut cell_bytes);
+        let mut bc = StatCoderContext::new(cell_bytes);
 
         let way_tag_coder = TagValueCoder::try_new(&mut bc, way_validator)?;
         let node_tag_coder = TagValueCoder::try_new(&mut bc, None)?;

@@ -10,7 +10,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, Error, ErrorKind};
+use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +22,19 @@ use super::codec::tag_coder::TagValueValidator;
 use super::micro_cache::DecodedMicroCache;
 use super::osm_file::OsmFile;
 use super::physical_file::PhysicalFile;
+use crate::types::BoundingBox;
+
+/// Result of decoding all MicroCache sub-cells overlapping a [`BoundingBox`].
+pub struct DecodedBbox {
+    pub cells: Vec<DecodedMicroCache>,
+    pub elevation_types: Vec<((i32, i32), u8)>,
+}
+
+struct RawRowChunk {
+    bytes: Vec<u8>,
+    cells: Vec<(usize, usize, i32, i32)>,
+    divisor: i32,
+}
 
 pub const DEFAULT_MAX_CACHED_SQUARES: usize = 64;
 
@@ -160,6 +174,97 @@ impl TileManager {
         Ok(decoded)
     }
 
+    fn read_square_rows(
+        osmf: &OsmFile,
+        file: &mut File,
+        rel_lon_range: RangeInclusive<i32>,
+        rel_lat_range: RangeInclusive<i32>,
+        out_chunks: &mut Vec<RawRowChunk>,
+    ) -> io::Result<()> {
+        let divisor = osmf.divisor;
+        let lon_start = *rel_lon_range.start();
+        let lon_end = *rel_lon_range.end();
+        if lon_start > lon_end || rel_lat_range.is_empty() {
+            return Ok(());
+        }
+
+        for rel_lat in rel_lat_range {
+            let first_sub = (rel_lat * divisor + lon_start) as usize;
+            let last_sub = (rel_lat * divisor + lon_end) as usize;
+            let row_start = osmf.get_cell_offsets(first_sub).0;
+            let row_end = osmf.get_cell_offsets(last_sub).1;
+            if row_end <= row_start {
+                continue;
+            }
+
+            let mut row_buf = vec![0u8; (row_end - row_start) as usize];
+            file.seek(SeekFrom::Start(row_start))?;
+            file.read_exact(&mut row_buf)?;
+
+            let mut cells = Vec::with_capacity((lon_end - lon_start + 1) as usize);
+            let lat_idx = divisor * osmf.lat_degree + rel_lat;
+            for rel_lon in lon_start..=lon_end {
+                let sub_idx = (rel_lat * divisor + rel_lon) as usize;
+                let (c_start, c_end) = osmf.get_cell_offsets(sub_idx);
+                if c_end > c_start {
+                    let lon_idx = divisor * osmf.lon_degree + rel_lon;
+                    cells.push((
+                        (c_start - row_start) as usize,
+                        (c_end - row_start) as usize,
+                        lon_idx,
+                        lat_idx,
+                    ));
+                }
+            }
+            if !cells.is_empty() {
+                out_chunks.push(RawRowChunk {
+                    bytes: row_buf,
+                    cells,
+                    divisor,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_row_chunks(
+        chunks: Vec<RawRowChunk>,
+        way_validator: Option<&dyn TagValueValidator>,
+    ) -> io::Result<Vec<DecodedMicroCache>> {
+        let decode_chunk = |mut chunk: RawRowChunk| -> io::Result<Vec<DecodedMicroCache>> {
+            let mut decoded = Vec::with_capacity(chunk.cells.len());
+            for (start, end, lon_idx, lat_idx) in chunk.cells {
+                let mc = DecodedMicroCache::decode_slice(
+                    &mut chunk.bytes[start..end],
+                    lon_idx,
+                    lat_idx,
+                    chunk.divisor,
+                    way_validator,
+                )?;
+                if !mc.nodes.is_empty() {
+                    decoded.push(mc);
+                }
+            }
+            Ok(decoded)
+        };
+
+        #[cfg(feature = "rayon")]
+        let nested: io::Result<Vec<Vec<DecodedMicroCache>>> =
+            chunks.into_par_iter().map(decode_chunk).collect();
+
+        #[cfg(not(feature = "rayon"))]
+        let nested: io::Result<Vec<Vec<DecodedMicroCache>>> =
+            chunks.into_iter().map(decode_chunk).collect();
+
+        let nested = nested?;
+        let total: usize = nested.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for mut v in nested {
+            flat.append(&mut v);
+        }
+        Ok(flat)
+    }
+
     /// Decodes all microcaches in a 1°×1° square.
     pub fn decode_all_in_square(
         &mut self,
@@ -173,46 +278,80 @@ impl TileManager {
         }
 
         let divisor = osmf.divisor;
-        let ncaches = (divisor * divisor) as usize;
-        let mut raw_cells = Vec::with_capacity(ncaches);
+        let mut chunks = Vec::with_capacity(divisor as usize);
+        Self::read_square_rows(
+            &osmf,
+            &mut file,
+            0..=divisor - 1,
+            0..=divisor - 1,
+            &mut chunks,
+        )?;
+        Self::decode_row_chunks(chunks, way_validator)
+    }
 
-        for sub_idx in 0..ncaches {
-            let bytes = osmf.read_cell_bytes(&mut file, sub_idx)?;
-            if !bytes.is_empty() {
-                let rel_lat = (sub_idx as i32) / divisor;
-                let rel_lon = (sub_idx as i32) % divisor;
-                let lon_idx = divisor * lon_degree + rel_lon;
-                let lat_idx = divisor * lat_degree + rel_lat;
-                raw_cells.push((bytes, lon_idx, lat_idx));
+    /// Decodes only the MicroCache sub-cells overlapping `bbox` across all touched 1°×1° squares,
+    /// reading contiguous rows from disk and decoding across all squares in parallel.
+    ///
+    /// Missing `.rd5` squares are skipped.
+    pub fn decode_bounding_box(
+        &mut self,
+        bbox: BoundingBox,
+        way_validator: Option<&dyn TagValueValidator>,
+    ) -> io::Result<DecodedBbox> {
+        let min_ilon = ((bbox.min_lon + 180.0) * 1_000_000.0).floor() as i32;
+        let max_ilon = ((bbox.max_lon + 180.0) * 1_000_000.0).ceil() as i32;
+        let min_ilat = ((bbox.min_lat + 90.0) * 1_000_000.0).floor() as i32;
+        let max_ilat = ((bbox.max_lat + 90.0) * 1_000_000.0).ceil() as i32;
+
+        let rel_range = |lo: i32, hi: i32, origin: i32, cellsize: i32, divisor: i32| {
+            if hi < origin || lo >= origin + 1_000_000 {
+                return None;
+            }
+            let r0 = ((lo - origin).max(0) / cellsize).clamp(0, divisor - 1);
+            let r1 = ((hi - origin).min(999_999) / cellsize).clamp(0, divisor - 1);
+            Some(r0..=r1)
+        };
+
+        let mut elevation_types = Vec::new();
+        let mut raw_chunks = Vec::new();
+
+        for lon_deg in min_ilon.div_euclid(1_000_000)..=max_ilon.div_euclid(1_000_000) {
+            for lat_deg in min_ilat.div_euclid(1_000_000)..=max_ilat.div_euclid(1_000_000) {
+                elevation_types.push((
+                    (lon_deg, lat_deg),
+                    self.get_elevation_type(lon_deg, lat_deg),
+                ));
+                let Ok((osmf, mut file)) = self.load_osm_file(lon_deg, lat_deg) else {
+                    continue;
+                };
+                if !osmf.has_data {
+                    continue;
+                }
+                let (Some(lon_r), Some(lat_r)) = (
+                    rel_range(
+                        min_ilon,
+                        max_ilon,
+                        lon_deg * 1_000_000,
+                        osmf.cellsize,
+                        osmf.divisor,
+                    ),
+                    rel_range(
+                        min_ilat,
+                        max_ilat,
+                        lat_deg * 1_000_000,
+                        osmf.cellsize,
+                        osmf.divisor,
+                    ),
+                ) else {
+                    continue;
+                };
+                Self::read_square_rows(&osmf, &mut file, lon_r, lat_r, &mut raw_chunks)?;
             }
         }
 
-        #[cfg(feature = "rayon")]
-        let results: io::Result<Vec<DecodedMicroCache>> = raw_cells
-            .into_par_iter()
-            .map(|(bytes, lon_idx, lat_idx)| {
-                DecodedMicroCache::decode(bytes, lon_idx, lat_idx, divisor, way_validator)
-            })
-            .filter_map(|res| match res {
-                Ok(mc) if !mc.nodes.is_empty() => Some(Ok(mc)),
-                Ok(_) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect();
-
-        #[cfg(not(feature = "rayon"))]
-        let results: io::Result<Vec<DecodedMicroCache>> = raw_cells
-            .into_iter()
-            .map(|(bytes, lon_idx, lat_idx)| {
-                DecodedMicroCache::decode(bytes, lon_idx, lat_idx, divisor, way_validator)
-            })
-            .filter_map(|res| match res {
-                Ok(mc) if !mc.nodes.is_empty() => Some(Ok(mc)),
-                Ok(_) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect();
-
-        results
+        Ok(DecodedBbox {
+            cells: Self::decode_row_chunks(raw_chunks, way_validator)?,
+            elevation_types,
+        })
     }
 }

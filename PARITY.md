@@ -11,9 +11,9 @@ Parity measurements compare `brouter-rs` release builds against `brouter.de` bas
 | Exact Ascend Match (`0 m`) | 18 / 18 routes | 18 / 18 |
 | Distance Match | 0.00% on 17 / 18, -0.09% on Alt 3 | 18 / 18 |
 | Max Time Delta | -0.08% | 0.00% |
-| Preloaded Graph Load + Profile Warm | 6,110 ms (6,626 cells, 5.3M nodes, 12.9M edges) | - |
-| Total Search Latency (18 routes, preloaded) | 30,178 ms | - |
-| Total Search Latency (18 routes, lazy) | 146,561 ms | - |
+| Preloaded Graph Load + Profile Warm | 2,333 ms (3,391 cells, 3.5M nodes, 8.5M edges) | - |
+| Total Search Latency (18 routes, preloaded) | 15,340 ms | - |
+| Total Search Latency (18 routes, lazy) | 141,293 ms | - |
 
 ## Route Distribution
 
@@ -21,24 +21,24 @@ Measured with `cargo run --release --example compare_routes` and `cargo run --re
 
 | Route | Profile | Points (RS / BR) | Dist Delta | Cost Delta | Time Delta | Ascend (RS / BR) | Preloaded | Lazy |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Clapham -> Hackney | `fastbike` | 918 / 918 | 0.00% | 0.00% | 0.00% | 12 / 12 m | 177 ms | 409 ms |
-| Clapham -> Hackney | `fastbike-lowtraffic` | 911 / 911 | 0.00% | 0.00% | 0.00% | 12 / 12 m | 126 ms | 275 ms |
-| Clapham -> Hackney | `fastbike-verylowtraffic` | 913 / 913 | 0.00% | 0.00% | 0.00% | 14 / 14 m | 115 ms | 263 ms |
-| London -> Brighton | `fastbike` | 3221 / 3221 | 0.00% | 0.00% | -0.07% | 675 / 675 m | 848 ms | 3,280 ms |
-| London -> Brighton | `fastbike-lowtraffic` | 3283 / 3283 | 0.00% | 0.00% | -0.03% | 798 / 798 m | 1,008 ms | 4,009 ms |
-| London -> Brighton | `fastbike-verylowtraffic` | 3728 / 3728 | 0.00% | 0.00% | -0.03% | 594 / 594 m | 2,262 ms | 7,854 ms |
-| London -> Oxford | `fastbike` | 3323 / 3323 | 0.00% | 0.00% | -0.03% | 551 / 551 m | 1,459 ms | 2,473 ms |
-| London -> Oxford | `fastbike-lowtraffic` | 2795 / 2795 | 0.00% | 0.00% | -0.02% | 482 / 482 m | 1,253 ms | 2,916 ms |
-| London -> Oxford | `fastbike-verylowtraffic` | 3920 / 3920 | 0.00% | 0.00% | 0.00% | 419 / 419 m | 1,648 ms | 6,768 ms |
-| London -> Cardiff | `fastbike` | 7759 / 7759 | 0.00% | 0.00% | -0.02% | 1111 / 1111 m | 2,400 ms | 15,014 ms |
-| London -> Cardiff | `fastbike-lowtraffic` | 7432 / 7432 | 0.00% | 0.00% | -0.01% | 1219 / 1219 m | 3,020 ms | 21,501 ms |
-| London -> Cardiff | `fastbike-verylowtraffic` | 8848 / 8848 | 0.00% | 0.00% | -0.06% | 1159 / 1159 m | 3,681 ms | 38,992 ms |
-| Richmond -> Windsor -> Marlow -> Oxford | `fastbike` | 2752 / 2752 | 0.00% | 0.00% | -0.03% | 433 / 433 m | 84 ms | 503 ms |
-| Richmond -> Windsor -> Marlow -> Oxford | `fastbike-lowtraffic` | 2702 / 2702 | 0.00% | 0.00% | -0.03% | 445 / 445 m | 119 ms | 485 ms |
-| Richmond -> Windsor -> Marlow -> Oxford | `fastbike-verylowtraffic` | 2870 / 2870 | 0.00% | 0.00% | -0.08% | 461 / 461 m | 213 ms | 912 ms |
-| London -> Brighton Alt 1 | `fastbike-lowtraffic` | 2975 / 2975 | 0.00% | 0.00% | 0.00% | 900 / 900 m | 2,516 ms | 8,962 ms |
-| London -> Brighton Alt 2 | `fastbike-lowtraffic` | 3156 / 3156 | 0.00% | 0.00% | -0.05% | 802 / 802 m | 4,532 ms | 13,669 ms |
-| London -> Brighton Alt 3 | `fastbike-lowtraffic` | 3307 / 3309 | -0.09% | 0.00% | -0.07% | 859 / 859 m | 4,717 ms | 18,276 ms |
+| Clapham -> Hackney | `fastbike` | 918 / 918 | 0.00% | 0.00% | 0.00% | 12 / 12 m | 69 ms | 359 ms |
+| Clapham -> Hackney | `fastbike-lowtraffic` | 911 / 911 | 0.00% | 0.00% | 0.00% | 12 / 12 m | 76 ms | 262 ms |
+| Clapham -> Hackney | `fastbike-verylowtraffic` | 913 / 913 | 0.00% | 0.00% | 0.00% | 14 / 14 m | 181 ms | 254 ms |
+| London -> Brighton | `fastbike` | 3221 / 3221 | 0.00% | 0.00% | -0.07% | 675 / 675 m | 477 ms | 2,799 ms |
+| London -> Brighton | `fastbike-lowtraffic` | 3283 / 3283 | 0.00% | 0.00% | -0.03% | 798 / 798 m | 530 ms | 3,419 ms |
+| London -> Brighton | `fastbike-verylowtraffic` | 3728 / 3728 | 0.00% | 0.00% | -0.03% | 594 / 594 m | 884 ms | 7,161 ms |
+| London -> Oxford | `fastbike` | 3323 / 3323 | 0.00% | 0.00% | -0.03% | 551 / 551 m | 427 ms | 2,412 ms |
+| London -> Oxford | `fastbike-lowtraffic` | 2795 / 2795 | 0.00% | 0.00% | -0.02% | 482 / 482 m | 601 ms | 2,875 ms |
+| London -> Oxford | `fastbike-verylowtraffic` | 3920 / 3920 | 0.00% | 0.00% | 0.00% | 419 / 419 m | 934 ms | 6,868 ms |
+| London -> Cardiff | `fastbike` | 7759 / 7759 | 0.00% | 0.00% | -0.02% | 1111 / 1111 m | 1,284 ms | 14,077 ms |
+| London -> Cardiff | `fastbike-lowtraffic` | 7432 / 7432 | 0.00% | 0.00% | -0.01% | 1219 / 1219 m | 1,806 ms | 23,129 ms |
+| London -> Cardiff | `fastbike-verylowtraffic` | 8848 / 8848 | 0.00% | 0.00% | -0.06% | 1159 / 1159 m | 1,937 ms | 35,522 ms |
+| Richmond -> Windsor -> Marlow -> Oxford | `fastbike` | 2752 / 2752 | 0.00% | 0.00% | -0.03% | 433 / 433 m | 55 ms | 398 ms |
+| Richmond -> Windsor -> Marlow -> Oxford | `fastbike-lowtraffic` | 2702 / 2702 | 0.00% | 0.00% | -0.03% | 445 / 445 m | 79 ms | 346 ms |
+| Richmond -> Windsor -> Marlow -> Oxford | `fastbike-verylowtraffic` | 2870 / 2870 | 0.00% | 0.00% | -0.08% | 461 / 461 m | 145 ms | 576 ms |
+| London -> Brighton Alt 1 | `fastbike-lowtraffic` | 2975 / 2975 | 0.00% | 0.00% | 0.00% | 900 / 900 m | 1,317 ms | 8,143 ms |
+| London -> Brighton Alt 2 | `fastbike-lowtraffic` | 3156 / 3156 | 0.00% | 0.00% | -0.05% | 802 / 802 m | 1,986 ms | 13,738 ms |
+| London -> Brighton Alt 3 | `fastbike-lowtraffic` | 3307 / 3309 | -0.09% | 0.00% | -0.07% | 859 / 859 m | 2,552 ms | 18,955 ms |
 
 ## Known Differences
 

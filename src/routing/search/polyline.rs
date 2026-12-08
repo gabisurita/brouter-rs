@@ -1,5 +1,7 @@
 //! Polyline and straight-edge section cost, elevation, and kinematic evaluation.
 
+use std::mem::MaybeUninit;
+
 use super::{EdgeContext, RoutingConfigs};
 use crate::dsl::evaluator::WayCostResult;
 use crate::graph::spatial::{self, calc_angle, distance, selev_to_elevation};
@@ -85,7 +87,8 @@ impl SearchEdgeCtx<'_> {
         pts: (Point2D, Point2D, Point3D),
         seg_dist: Distance,
         is_junction: bool,
-        path_state: &mut PathState,
+        ehbd: &mut i32,
+        ehbu: &mut i32,
         path_selev: &mut i16,
     ) -> Cost {
         let (p_prev, p1, p2) = pts;
@@ -110,7 +113,8 @@ impl SearchEdgeCtx<'_> {
         };
 
         StdPathCalculator::process_section_search(
-            path_state,
+            ehbd,
+            ehbu,
             self.way_cost,
             self.elev_cfg,
             seg_dist,
@@ -121,12 +125,14 @@ impl SearchEdgeCtx<'_> {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn step_curved(
         &self,
         a: Point2D,
         b: Point3D,
         is_junction: bool,
-        path_state: &mut PathState,
+        ehbd: &mut i32,
+        ehbu: &mut i32,
         path_selev: &mut i16,
         accum: &mut CurvedAccum,
     ) -> bool {
@@ -143,7 +149,8 @@ impl SearchEdgeCtx<'_> {
             (accum.p_prev, a, b),
             seg_dist,
             is_junction,
-            path_state,
+            ehbd,
+            ehbu,
             path_selev,
         );
         accum.cost = accum.cost.saturating_add(sec_cost).min(u32::MAX - 1);
@@ -156,7 +163,8 @@ impl SearchEdgeCtx<'_> {
     fn eval_curved_intermediates(
         &self,
         mut intermediates: impl Iterator<Item = Point3D>,
-        path_state: &mut PathState,
+        ehbd: &mut i32,
+        ehbu: &mut i32,
         path_selev: &mut i16,
     ) -> Option<(Cost, Distance, Cost, Point2D)> {
         let mut p1 = intermediates.next()?;
@@ -182,7 +190,8 @@ impl SearchEdgeCtx<'_> {
             self.s_pt.to_2d(),
             p1,
             true,
-            path_state,
+            ehbd,
+            ehbu,
             path_selev,
             &mut accum,
         ) {
@@ -190,7 +199,7 @@ impl SearchEdgeCtx<'_> {
         }
 
         for p2 in intermediates {
-            if !self.step_curved(p1.to_2d(), p2, false, path_state, path_selev, &mut accum) {
+            if !self.step_curved(p1.to_2d(), p2, false, ehbd, ehbu, path_selev, &mut accum) {
                 return None;
             }
             p1 = p2;
@@ -200,7 +209,8 @@ impl SearchEdgeCtx<'_> {
             p1.to_2d(),
             self.t_pt,
             false,
-            path_state,
+            ehbd,
+            ehbu,
             path_selev,
             &mut accum,
         ) {
@@ -215,20 +225,22 @@ impl SearchEdgeCtx<'_> {
     pub(super) fn process_straight(
         &self,
         seg_dist: Distance,
-        path_state: &mut PathState,
+        ehbd: &mut i32,
+        ehbu: &mut i32,
         path_selev: &mut i16,
     ) -> Cost {
         self.eval_segment(
             (self.prev_point, self.s_pt.to_2d(), self.t_pt),
             seg_dist,
             true,
-            path_state,
+            ehbd,
+            ehbu,
             path_selev,
         )
     }
 
     /// Streams a curved edge directly from `geometry_pool` without copying into `poly_buf`
-    /// (using a small stack buffer iterated in reverse for reverse edges with `<= 32` points).
+    /// (using an uninitialized stack buffer iterated in reverse for reverse edges with `<= 32` points).
     ///
     /// Returns `None` if blocked by a turn restriction or hard no-go area; otherwise returns
     /// `Some((edge_cost, edge_dist, nogo_cost, penultimate_pt))`.
@@ -237,7 +249,8 @@ impl SearchEdgeCtx<'_> {
         &self,
         geom: &[DecodedGeometryPoint],
         is_reverse: bool,
-        path_state: &mut PathState,
+        ehbd: &mut i32,
+        ehbu: &mut i32,
         path_selev: &mut i16,
         scratch_poly: &mut Vec<Point3D>,
     ) -> Option<(Cost, Distance, Cost, Point2D)> {
@@ -251,23 +264,25 @@ impl SearchEdgeCtx<'_> {
                 cur.elev = cur.elev.wrapping_add(gp.delev as i16);
                 cur
             });
-            return self.eval_curved_intermediates(iter, path_state, path_selev);
+            return self.eval_curved_intermediates(iter, ehbd, ehbu, path_selev);
         }
 
         // Reverse curved edge: deltas are encoded from target toward source, so accumulate once
-        // and stream in reverse without reversing the buffer.
+        // into an uninitialized stack buffer (or `scratch_poly` for > 32 points) and iterate in reverse.
         const STACK_CAP: usize = 32;
         let len = geom.len();
-        let mut stack_buf = [Point3D::new(0, 0, 0); STACK_CAP];
+        let mut stack_buf: [MaybeUninit<Point3D>; STACK_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_CAP];
         let mut cur = self.t_pt;
         let rev_pts: &[Point3D] = if len <= STACK_CAP {
             for (slot, gp) in stack_buf[..len].iter_mut().zip(geom.iter()) {
                 cur.lon += gp.dlon;
                 cur.lat += gp.dlat;
                 cur.elev = cur.elev.wrapping_add(gp.delev as i16);
-                *slot = cur;
+                slot.write(cur);
             }
-            &stack_buf[..len]
+            // SAFETY: all `len` elements in `stack_buf[..len]` were initialized in the loop above.
+            unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<Point3D>(), len) }
         } else {
             scratch_poly.clear();
             scratch_poly.reserve(len);
@@ -280,7 +295,7 @@ impl SearchEdgeCtx<'_> {
             scratch_poly.as_slice()
         };
 
-        self.eval_curved_intermediates(rev_pts.iter().rev().copied(), path_state, path_selev)
+        self.eval_curved_intermediates(rev_pts.iter().rev().copied(), ehbd, ehbu, path_selev)
     }
 }
 

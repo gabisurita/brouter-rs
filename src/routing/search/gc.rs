@@ -7,7 +7,7 @@ use crate::graph::routing_graph::NO_DESC;
 use crate::graph::spatial;
 use crate::types::Point2D;
 
-impl<'a> SearchPassState<'a> {
+impl<'a> SearchPassState<'a, '_> {
     /// Prunes settled interior nodes and edges that can no longer participate in a valid path to the target.
     ///
     /// Matches Java BRouter's `OsmNodesMap.collectOutreachers` + `canEscape`:
@@ -73,15 +73,16 @@ impl<'a> SearchPassState<'a> {
 
         for item in self.open_set.as_slice() {
             let sn = self.node_pool.get(item.node_idx);
-            if sn.node_id == 0 || (sn.edge_idx != u32::MAX && self.is_edge_closed(sn.edge_idx)) {
+            if sn.is_target() || (sn.edge_idx != u32::MAX && self.is_edge_closed(sn.edge_idx)) {
                 continue;
             }
-            if pass1_bound
-                .is_some_and(|(_, max_cost)| sn.cost.saturating_add(sn.air_dist) > max_cost)
-            {
+            if pass1_bound.is_some_and(|(_, max_cost)| {
+                let d = spatial::distance(Point2D::new(sn.ilon, sn.ilat), target_cp) as u32;
+                sn.cost.saturating_add(d) > max_cost
+            }) {
                 continue;
             }
-            let u_id = sn.node_id;
+            let u_id = sn.node_id();
             if ctx.graph.node_edge_offsets.contains_key(&u_id) {
                 enqueue_finalized(
                     u_id,
@@ -247,13 +248,8 @@ impl<'a> SearchPassState<'a> {
         }
 
         for (idx, h) in self.history.iter().enumerate() {
-            if (marked_history[idx >> 6] & (1u64 << (idx & 63))) != 0 {
-                if h.node_id != 0 {
-                    keep_nodes.insert(h.node_id);
-                }
-                if h.from_node_id != 0 {
-                    keep_nodes.insert(h.from_node_id);
-                }
+            if (marked_history[idx >> 6] & (1u64 << (idx & 63))) != 0 && h.node_id != 0 {
+                keep_nodes.insert(h.node_id);
             }
         }
 
@@ -281,22 +277,25 @@ impl<'a> SearchPassState<'a> {
         let mut live_edge_idxs: FastHashSet<u32> = FastHashSet::default();
         for item in drained_items {
             let sn_copy = *self.node_pool.get(item.node_idx);
-            let keep = if sn_copy.node_id == 0 {
+            let sn_node_id = sn_copy.node_id();
+            let keep = if sn_node_id == 0 {
                 true
             } else {
                 let edge_open =
                     sn_copy.edge_idx == u32::MAX || !self.is_edge_closed(sn_copy.edge_idx);
                 let bound_ok = !pass1_bound.is_some_and(|(_, max_cost)| {
-                    sn_copy.cost.saturating_add(sn_copy.air_dist) > max_cost
+                    let d = spatial::distance(Point2D::new(sn_copy.ilon, sn_copy.ilat), target_cp)
+                        as u32;
+                    sn_copy.cost.saturating_add(d) > max_cost
                 });
-                edge_open && bound_ok && keep_nodes.contains(&sn_copy.node_id)
+                edge_open && bound_ok && keep_nodes.contains(&sn_node_id)
             };
             if keep {
-                if sn_copy.node_id != 0 {
+                if sn_node_id != 0 {
                     let (new_start, new_count) = ctx
                         .graph
                         .node_edge_offsets
-                        .get(&sn_copy.node_id)
+                        .get(&sn_node_id)
                         .copied()
                         .unwrap_or((u32::MAX, 0));
                     let sn = self.node_pool.get_mut(item.node_idx);

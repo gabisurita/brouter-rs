@@ -3,9 +3,7 @@
 //! Includes compact open-set node representation, min-heap priority items,
 //! slot-recycled node pools, and edge candidate dominance tracking.
 
-use std::collections::hash_map::Entry;
-
-use super::path::PathState;
+use crate::graph::node::make_node_id;
 use crate::types::{Cost, ElevationQuarterMeters, MicroDegrees, NodeId, Point3D};
 
 /// Candidate path reaching an edge, used for Pareto dominance pruning and multi-candidate expansion.
@@ -116,20 +114,22 @@ const FLAG_UNTOUCHED: u64 = 0;
 const FLAG_OPEN: u64 = 1;
 const FLAG_CLOSED: u64 = 2;
 
-/// L2-resident 2-bit-per-edge state flags paired with an open-frontier `FastHashMap`
-/// and 24-byte single-candidate `EdgeEntry` pool (with lazy spill for rare multi-candidate edges).
+/// L2-resident 2-bit-per-edge state flags paired with a flat `open_slots` array indexed by
+/// `edge_idx` and a 24-byte single-candidate `EdgeEntry` pool (with lazy spill for rare
+/// multi-candidate edges).
 ///
-/// Using a 2-bit bitset (~1.8 MB for 7.3M edges, ~3.2 MB for 12.9M edges) in front of the
-/// frontier map avoids a dense `Vec<u32>` indexed by `edge_idx` (29 to 52 MB), which spills L2
-/// cache on every probe.
+/// The 2-bit `edge_flags` bitset (~1.8 MB for 7.3M edges) sits in L2 and filters out all
+/// untouched and closed probes before `open_slots` is ever touched, avoiding both hash table
+/// overhead and L2 pollution. Between search passes only `edge_flags` is cleared; `open_slots`
+/// never needs zeroing because entries are only read when `flag == FLAG_OPEN`.
 ///
 /// 2-bit encoding in `edge_flags` (32 edges per `u64`):
-/// - `0`: untouched (open, no candidate yet; skips `open_map`)
-/// - `1`: open (has an active `EdgeEntry` in `open_map`)
-/// - `2`: closed (skips `open_map`)
+/// - `0`: untouched (open, no candidate yet; skips `open_slots`)
+/// - `1`: open (`open_slots[edge_idx]` holds an active `EdgeEntry` index)
+/// - `2`: closed (skips `open_slots`)
 pub(crate) struct EdgeTable {
     edge_flags: Vec<u64>,
-    open_map: FastHashMap<u32, u32>,
+    open_slots: Vec<u32>,
     entries: Vec<EdgeEntry>,
     entries_free: Vec<u32>,
     spills: Vec<EdgeSpill>,
@@ -142,10 +142,7 @@ impl EdgeTable {
         let entry_cap = heap_cap.min(65_536);
         Self {
             edge_flags: vec![0u64; num_words],
-            open_map: FastHashMap::with_capacity_and_hasher(
-                heap_cap.min(32_768),
-                Default::default(),
-            ),
+            open_slots: vec![0u32; total_edges],
             entries: Vec::with_capacity(entry_cap),
             entries_free: Vec::with_capacity(heap_cap.min(16_384)),
             spills: Vec::with_capacity(256),
@@ -153,11 +150,25 @@ impl EdgeTable {
         }
     }
 
+    /// Resets per-pass state while retaining allocated `open_slots` and pool storage.
+    /// Only `edge_flags` is cleared; `open_slots` is never read unless `flag == FLAG_OPEN`.
+    pub(crate) fn reset(&mut self, total_edges: usize) {
+        self.edge_flags.fill(0);
+        self.ensure_len(total_edges);
+        self.entries.clear();
+        self.entries_free.clear();
+        self.spills.clear();
+        self.spills_free.clear();
+    }
+
     #[inline(always)]
     pub(crate) fn ensure_len(&mut self, min_len: usize) {
         let num_words = min_len.div_ceil(32);
         if self.edge_flags.len() < num_words {
             self.edge_flags.resize(num_words, 0);
+        }
+        if self.open_slots.len() < min_len {
+            self.open_slots.resize(min_len, 0);
         }
     }
 
@@ -188,13 +199,13 @@ impl EdgeTable {
     }
 
     /// Returns `0` if `edge_idx` has no open candidate (via L2-resident 2-bit flag without touching
-    /// `open_map`), or `entry_idx + 1` if it currently has an active open `EdgeEntry`.
+    /// `open_slots`), or `entry_idx + 1` if it currently has an active open `EdgeEntry`.
     #[inline(always)]
     pub(crate) fn open_slot(&self, edge_idx: u32) -> u32 {
         if self.get_flag(edge_idx) != FLAG_OPEN {
             return 0;
         }
-        self.open_map.get(&edge_idx).map(|&e| e + 1).unwrap_or(0)
+        self.open_slots[edge_idx as usize] + 1
     }
 
     #[cfg(test)]
@@ -219,14 +230,13 @@ impl EdgeTable {
             return;
         }
         if prev == FLAG_OPEN {
-            if let Some(entry_idx) = self.open_map.remove(&edge_idx) {
-                self.free_entry(entry_idx);
-            }
+            let entry_idx = self.open_slots[edge_idx as usize];
+            self.free_entry(entry_idx);
         }
         self.set_flag(edge_idx, FLAG_CLOSED);
     }
 
-    /// Marks `edge_idx` closed only if it is untouched (1 L2 flag load, never touches `open_map`).
+    /// Marks `edge_idx` closed only if it is untouched (1 L2 flag load, never touches `open_slots`).
     #[inline(always)]
     pub(crate) fn close_if_untouched(&mut self, edge_idx: u32) {
         if self.get_flag(edge_idx) == FLAG_UNTOUCHED {
@@ -245,8 +255,7 @@ impl EdgeTable {
         curr_cost: Cost,
         curr_ehbd: i32,
         curr_ehbu: i32,
-        down_div: i32,
-        up_div: i32,
+        divisors: impl FnOnce() -> (i32, i32),
         collect_extra: bool,
         out_cands: &mut Vec<CandidateState>,
     ) -> bool {
@@ -255,9 +264,10 @@ impl EdgeTable {
             return false;
         }
         if flag == FLAG_OPEN {
-            if let Entry::Occupied(occ) = self.open_map.entry(edge_idx) {
-                let entry_idx = *occ.get();
-                let entry = self.entries[entry_idx as usize];
+            let entry_idx = self.open_slots[edge_idx as usize];
+            let entry = self.entries[entry_idx as usize];
+            if entry.first.cost < curr_cost || entry.spill_idx != u32::MAX {
+                let (down_div, up_div) = divisors();
                 let curr_cand = CandidateState::new(curr_cost, curr_ehbd, curr_ehbu);
                 if entry.first.cost < curr_cost
                     && curr_cand.is_definitely_worse_than(&entry.first, down_div, up_div)
@@ -279,9 +289,8 @@ impl EdgeTable {
                         out_cands.extend_from_slice(spill_slice);
                     }
                 }
-                occ.remove();
-                self.free_entry(entry_idx);
             }
+            self.free_entry(entry_idx);
         }
         self.set_flag(edge_idx, FLAG_CLOSED);
         true
@@ -345,8 +354,12 @@ impl EdgeTable {
                 self.entries.push(entry);
                 idx
             };
+            let idx = edge_idx as usize;
+            if idx >= self.open_slots.len() {
+                self.open_slots.resize(idx + 1, 0);
+            }
+            self.open_slots[idx] = entry_idx;
             self.set_flag(edge_idx, FLAG_OPEN);
-            self.open_map.insert(edge_idx, entry_idx);
             return;
         }
 
@@ -453,53 +466,133 @@ impl EdgeTable {
 
     /// Releases open edge entries not in `live_edge_idxs` while preserving closed flags.
     pub(crate) fn retain_open_edges(&mut self, live_edge_idxs: &FastHashSet<u32>) {
-        let mut to_clear: Vec<(u32, u32)> = Vec::new();
-        self.open_map.retain(|&edge_idx, &mut entry_idx| {
-            if live_edge_idxs.contains(&edge_idx) {
-                true
-            } else {
-                to_clear.push((edge_idx, entry_idx));
-                false
+        for word_idx in 0..self.edge_flags.len() {
+            let mut w = self.edge_flags[word_idx];
+            if w == 0 {
+                continue;
             }
-        });
-        for (edge_idx, entry_idx) in to_clear {
-            self.free_entry(entry_idx);
-            if self.get_flag(edge_idx) == FLAG_OPEN {
-                self.set_flag(edge_idx, FLAG_UNTOUCHED);
+            let base = (word_idx << 5) as u32;
+            let mut new_w = w;
+            let mut bit = 0u32;
+            while w != 0 {
+                if (w & 3) == FLAG_OPEN {
+                    let edge_idx = base + bit;
+                    if !live_edge_idxs.contains(&edge_idx) {
+                        let entry_idx = self.open_slots[edge_idx as usize];
+                        self.free_entry(entry_idx);
+                        new_w &= !(3u64 << (bit << 1));
+                    }
+                }
+                w >>= 2;
+                bit += 1;
             }
+            self.edge_flags[word_idx] = new_w;
         }
     }
 }
 
-/// Search node stored in the preallocated node pool.
-/// Hot A* search fields are grouped ahead of `path_state` so cold car/detail fields sit at the tail.
+const NODE_FLAG_IN_DESTINATION: u8 = 1 << 0;
+const NODE_FLAG_CAN_LEAVE_DEST: u8 = 1 << 1;
+const NODE_FLAG_HAS_TR: u8 = 1 << 2;
+const NODE_FLAG_IS_TARGET: u8 = 1 << 3;
+
+/// Extra kinematic state kept in a side array on [`NodePool`] only for car-kinematic profiles.
+#[derive(Clone, Copy, Default)]
+pub struct CarNodeState {
+    pub ekin: f64,
+    pub floating_angle_left: f32,
+    pub floating_angle_right: f32,
+}
+
+impl CarNodeState {
+    #[inline(always)]
+    pub fn from_path_state(ps: &super::path::PathState) -> Self {
+        Self {
+            ekin: ps.ekin,
+            floating_angle_left: ps.floating_angle_left,
+            floating_angle_right: ps.floating_angle_right,
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_path_state(self, ehbd: i32, ehbu: i32) -> super::path::PathState {
+        super::path::PathState {
+            ehbd,
+            ehbu,
+            ekin: self.ekin,
+            floating_angle_left: self.floating_angle_left,
+            floating_angle_right: self.floating_angle_right,
+            ..Default::default()
+        }
+    }
+}
+
+/// Compact 64-byte search node stored in the preallocated node pool.
+///
+/// Reconstructs `node_id` from `(ilon, ilat)` (or `0` when `is_target()`), reads priority from
+/// [`HeapItem`], derives divisors/priority classifier lazily via `way_idx`, and stores car
+/// kinematic fields in a side array on [`NodePool`] only when `car_kinematic.is_some()`.
 #[derive(Clone, Copy, Default)]
 pub struct SearchNode {
-    pub node_id: NodeId,
     pub from_node_id: NodeId,
-    pub cost: Cost,
-    pub air_dist: Cost,
-    pub priority: Cost,
-    pub edge_idx: u32,
-    pub rev_edge_idx: u32,
-    pub out_edges_start: u32,
-    pub history_idx: u32,
-    pub node_desc_id: u32,
     pub ilon: MicroDegrees,
     pub ilat: MicroDegrees,
     pub prev_lon: MicroDegrees,
     pub prev_lat: MicroDegrees,
-    pub down_div: i32,
-    pub up_div: i32,
-    pub priority_classifier: i32,
+    pub cost: Cost,
+    pub edge_idx: u32,
+    pub rev_edge_idx: u32,
+    pub out_edges_start: u32,
+    pub history_idx: u32,
+    pub ehbd: i32,
+    pub ehbu: i32,
+    pub way_idx: u32,
     pub out_edges_count: u16,
     pub selev: ElevationQuarterMeters,
     pub path_selev: ElevationQuarterMeters,
     pub last_classifier: u8,
-    pub in_destination: bool,
-    pub can_leave_destination: bool,
-    pub has_tr: bool,
-    pub path_state: PathState,
+    pub flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<SearchNode>() == 64);
+
+impl SearchNode {
+    #[inline(always)]
+    pub fn pack_flags(in_dest: bool, can_leave: bool, has_tr: bool, is_target: bool) -> u8 {
+        (in_dest as u8)
+            | ((can_leave as u8) << 1)
+            | ((has_tr as u8) << 2)
+            | ((is_target as u8) << 3)
+    }
+
+    #[inline(always)]
+    pub fn in_destination(&self) -> bool {
+        (self.flags & NODE_FLAG_IN_DESTINATION) != 0
+    }
+
+    #[inline(always)]
+    pub fn can_leave_destination(&self) -> bool {
+        (self.flags & NODE_FLAG_CAN_LEAVE_DEST) != 0
+    }
+
+    #[inline(always)]
+    pub fn has_tr(&self) -> bool {
+        (self.flags & NODE_FLAG_HAS_TR) != 0
+    }
+
+    #[inline(always)]
+    pub fn is_target(&self) -> bool {
+        (self.flags & NODE_FLAG_IS_TARGET) != 0
+    }
+
+    #[inline(always)]
+    pub fn node_id(&self) -> NodeId {
+        if self.is_target() {
+            0
+        } else {
+            make_node_id(self.ilon, self.ilat)
+        }
+    }
 }
 
 /// Compact 8-byte item stored in the [`QuadHeap`] priority queue.
@@ -622,13 +715,19 @@ impl QuadHeap {
 /// Preallocated memory pool with slot recycling for search nodes.
 pub struct NodePool {
     nodes: Vec<SearchNode>,
+    car_states: Vec<CarNodeState>,
     free_list: Vec<u32>,
 }
 
 impl NodePool {
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub fn with_capacity(capacity: usize, with_car: bool) -> Self {
         Self {
             nodes: Vec::with_capacity(capacity),
+            car_states: if with_car {
+                Vec::with_capacity(capacity)
+            } else {
+                Vec::new()
+            },
             free_list: Vec::with_capacity(capacity / 4),
         }
     }
@@ -641,6 +740,20 @@ impl NodePool {
         } else {
             let idx = self.nodes.len() as u32;
             self.nodes.push(node);
+            idx
+        }
+    }
+
+    #[inline(always)]
+    pub fn alloc_with_car(&mut self, node: SearchNode, car: CarNodeState) -> u32 {
+        if let Some(idx) = self.free_list.pop() {
+            self.nodes[idx as usize] = node;
+            self.car_states[idx as usize] = car;
+            idx
+        } else {
+            let idx = self.nodes.len() as u32;
+            self.nodes.push(node);
+            self.car_states.push(car);
             idx
         }
     }
@@ -661,20 +774,32 @@ impl NodePool {
         self.free_list.push(idx);
         node
     }
+
+    #[inline(always)]
+    pub fn free_with_car(&mut self, idx: u32) -> (SearchNode, CarNodeState) {
+        let node = self.nodes[idx as usize];
+        let car = if self.car_states.is_empty() {
+            CarNodeState::default()
+        } else {
+            self.car_states[idx as usize]
+        };
+        self.free_list.push(idx);
+        (node, car)
+    }
 }
 
-/// Step recorded in the search history DAG for path backtracking.
+/// Compact 24-byte step recorded in the search history DAG for path backtracking.
 #[derive(Clone, Copy)]
 pub struct HistoryStep {
     pub node_id: NodeId,
-    pub from_node_id: NodeId,
-    pub cost: Cost,
-    pub global_edge_idx: u32,
-    pub edge_idx: u16,
-    pub maxspeed: f32,
     /// Predecessor index in history array (u32::MAX represents None/root).
     pub prev_idx: u32,
+    pub global_edge_idx: u32,
+    pub cost: Cost,
+    pub edge_idx: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<HistoryStep>() == 24);
 
 /// Reconstructed track step with optional sliced polyline points.
 #[derive(Clone)]
@@ -684,7 +809,6 @@ pub struct TrackStep {
     pub cost: Cost,
     pub global_edge_idx: u32,
     pub edge_idx: u16,
-    pub maxspeed: f32,
     pub sliced_points: Option<Vec<Point3D>>,
 }
 

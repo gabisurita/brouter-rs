@@ -134,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             min_lon, max_lon, min_lat, max_lat
         );
         let mut tile_mgr = TileManager::new("data/segments4");
-        let mut g = RoutingGraph::with_capacities(4_500_000, 11_000_000);
+        let mut g = RoutingGraph::new();
         let bbox = BoundingBox::new(min_lon, min_lat, max_lon, max_lat);
         let loaded_cells = g.load_bounding_box(&mut tile_mgr, bbox)?;
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;

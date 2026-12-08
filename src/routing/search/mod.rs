@@ -949,6 +949,7 @@ impl AStarRouter {
         let mut ref_nodes: HashSet<NodeId> = HashSet::new();
         let mut target_result = None;
 
+        let mut edge_table = crate::routing::state::EdgeTable::new(graph.total_edges, heap_cap);
         for alt in 0..=alternative_idx {
             control.check_abort()?;
             if alt > 0 {
@@ -979,6 +980,7 @@ impl AStarRouter {
                 &pass_configs,
                 &pass0_params,
                 &pass0_limits,
+                &mut edge_table,
             )?;
 
             let winning_track = if pass2_coeff >= 0.0 {
@@ -1014,6 +1016,7 @@ impl AStarRouter {
                     &pass_configs,
                     &pass1_params,
                     &pass1_limits,
+                    &mut edge_table,
                 );
 
                 match pass1_res {
@@ -1160,8 +1163,9 @@ mod tests {
         // X2, X3 in C_pocket2 (lat_idx + 1)
         let pocket2_lat: i32 = 141_018_000;
         let pocket2_cell = (x_lon.div_euclid(12_500), pocket2_lat.div_euclid(12_500));
-        // T in C_target (lon_idx = 14403)
+        // T in C_target (lon_idx = 14403), forwarding to T2 so post-GC finalization appends edges
         let t_lon: i32 = 180_040_000;
+        let t2_lon: i32 = 180_045_000;
         let t_cell = (t_lon.div_euclid(12_500), lat_idx);
 
         let mut cells = HashMap::new();
@@ -1261,14 +1265,30 @@ mod tests {
             DecodedMicroCache {
                 lon_idx: t_cell.0,
                 lat_idx: t_cell.1,
-                nodes: vec![DecodedNode {
-                    ilon: t_lon,
-                    ilat: lat,
-                    selev: 100,
-                    node_tags: None,
-                    turn_restrictions: Vec::new(),
-                    links: Vec::new(),
-                }],
+                nodes: vec![
+                    DecodedNode {
+                        ilon: t_lon,
+                        ilat: lat,
+                        selev: 100,
+                        node_tags: None,
+                        turn_restrictions: Vec::new(),
+                        links: vec![DecodedLink {
+                            target_lon: t2_lon,
+                            target_lat: lat,
+                            is_reverse: false,
+                            way_tags: way_tags(),
+                            geometry: Vec::new(),
+                        }],
+                    },
+                    DecodedNode {
+                        ilon: t2_lon,
+                        ilat: lat,
+                        selev: 100,
+                        node_tags: None,
+                        turn_restrictions: Vec::new(),
+                        links: Vec::new(),
+                    },
+                ],
             },
         );
 
@@ -1276,7 +1296,7 @@ mod tests {
         let x_id = make_node_id(x_lon, lat);
         let x2_id = make_node_id(x_lon, pocket2_lat);
         let x3_id = make_node_id(x_lon + 1000, pocket2_lat);
-        let t_id = make_node_id(t_lon, lat);
+        let t2_id = make_node_id(t2_lon, lat);
 
         let mut graph = RoutingGraph::with_cell_provider(Arc::new(PocketProvider { cells }));
         graph.ensure_node_finalized(b_id);
@@ -1289,9 +1309,10 @@ mod tests {
             .find(|e| e.target_id == x_id)
             .unwrap()
             .edge_idx;
+        let x_out_edge_idx = graph.get_edges(x_id)[0].edge_idx;
 
         let start_mwp = MatchedWaypoint::new("from", Point2D::new(b_lon, lat), 50.0);
-        let target_mwp = MatchedWaypoint::new("to", Point2D::new(t_lon, lat), 50.0);
+        let target_mwp = MatchedWaypoint::new("to", Point2D::new(t2_lon, lat), 50.0);
 
         let kinematic_cfg = KinematicConfig::from_profile(&profile);
         let elev_cfg = ElevationConfig::from_profile(&profile);
@@ -1313,24 +1334,21 @@ mod tests {
 
         let mut gref = GraphRef::from(&mut graph);
         let mut ctx = SearchPassContext::new(&mut gref, &lookups, &profile, &pass_cfg, &params);
-        let total_edges = ctx.graph.total_edges;
+        let mut edge_table = crate::routing::state::EdgeTable::new(ctx.graph.total_edges, 1024);
         let mut state = SearchPassState::new(
             &ctx,
             &profile,
             SearchLimits::new(None, 1024, SearchControl::default()),
-            total_edges,
+            &mut edge_table,
         );
 
         // Seed B and a dead pocket node X on the open set
         let b_slice = ctx.graph.get_node_edge_slice(b_id);
         let b_idx = state.node_pool.alloc(SearchNode {
-            node_id: b_id,
             from_node_id: 0,
             ilon: b_lon,
             ilat: lat,
             cost: 0,
-            air_dist: 1000,
-            priority: 1500,
             history_idx: u32::MAX,
             edge_idx: u32::MAX,
             rev_edge_idx: u32::MAX,
@@ -1338,7 +1356,7 @@ mod tests {
             out_edges_count: b_slice.1,
             selev: 100,
             path_selev: 100,
-            node_desc_id: NO_DESC,
+            way_idx: u32::MAX,
             ..Default::default()
         });
         state.open_set.push(HeapItem {
@@ -1351,13 +1369,10 @@ mod tests {
             .push_raw(b_to_x_edge_idx, CandidateState::new(500, 0, 0));
         let x_slice = ctx.graph.get_node_edge_slice(x_id);
         let x_idx = state.node_pool.alloc(SearchNode {
-            node_id: x_id,
             from_node_id: b_id,
             ilon: x_lon,
             ilat: lat,
             cost: 500,
-            air_dist: 2000,
-            priority: 3500,
             history_idx: u32::MAX,
             edge_idx: b_to_x_edge_idx,
             rev_edge_idx: u32::MAX,
@@ -1365,7 +1380,7 @@ mod tests {
             out_edges_count: x_slice.1,
             selev: 100,
             path_selev: 100,
-            node_desc_id: NO_DESC,
+            way_idx: u32::MAX,
             ..Default::default()
         });
         state.open_set.push(HeapItem {
@@ -1373,8 +1388,16 @@ mod tests {
             node_idx: x_idx,
         });
 
+        // Close an evicted trailing edge index (which collides with the next post-GC flat offset)
+        // to catch any stale `edge_idx_is_flat == true` bug even in release builds.
+        state.mark_edge_closed(x_out_edge_idx);
+
         state.gc_graph(&mut ctx);
 
+        assert!(
+            !ctx.graph.edge_idx_is_flat,
+            "Trailing-only compaction truncates flat_edges below total_edges and must clear edge_idx_is_flat"
+        );
         assert!(
             state.is_edge_closed(b_to_x_edge_idx),
             "Frontier edge into evicted pocket must be closed"
@@ -1395,7 +1418,7 @@ mod tests {
 
         state.run_search(&mut ctx).unwrap();
         let track = state.reconstruct_track(&ctx).unwrap();
-        assert_eq!(track.steps.last().unwrap().node_id, t_id);
+        assert_eq!(track.steps.last().unwrap().node_id, t2_id);
         assert!(
             !ctx.graph.loaded_cells.contains_key(&x_cell),
             "Evicted pocket cell must not be re-opened after GC"

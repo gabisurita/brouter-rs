@@ -178,7 +178,7 @@ impl ServerState {
         bbox: BoundingBox,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut tile_mgr = TileManager::new(&segments_dir);
-        let mut graph = RoutingGraph::with_capacities(4_500_000, 11_000_000);
+        let mut graph = RoutingGraph::new();
         graph.load_bounding_box(&mut tile_mgr, bbox)?;
         Self::with_graph(segments_dir, profiles_dir, Arc::new(graph))
     }

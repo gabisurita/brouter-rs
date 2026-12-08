@@ -42,8 +42,6 @@ pub struct WayCostResult {
     pub nodeaccessgranted: bool,
     pub istrafficbackbone: bool,
     // Cold / detail-mode / derived fields
-    pub downhillmaxslopecostdiv: i32,
-    pub uphillmaxslopecostdiv: i32,
     pub trafficsourcedensity: f32,
     pub uphillcost: f32,
     pub downhillcost: f32,
@@ -55,10 +53,6 @@ pub struct WayCostResult {
     pub downhillmaxslopecost: f32,
     pub maxspeed_explicit: f32,
     pub minspeed: f32,
-    pub uphillcutoff_i: i32,
-    pub downhillcutoff_i: i32,
-    pub uphillmaxslope_i: i32,
-    pub downhillmaxslope_i: i32,
 }
 
 impl WayCostResult {
@@ -68,20 +62,14 @@ impl WayCostResult {
         self.uphillmaxslope_f = self.uphillmaxslope * 10000.0;
         self.downhillmaxslope_f = self.downhillmaxslope * 10000.0;
 
-        self.uphillcutoff_i = self.uphillcutoff_f as i32;
-        self.downhillcutoff_i = self.downhillcutoff_f as i32;
-        self.uphillmaxslope_i = self.uphillmaxslope_f as i32;
-        self.downhillmaxslope_i = self.downhillmaxslope_f as i32;
-
         let down_cost = self.downhillcost as i32;
         self.downhillcostdiv = if down_cost > 0 {
             1_000_000 / down_cost
         } else {
             0
         };
-
         let down_max_cost = self.downhillmaxslopecost as i32;
-        self.downhillmaxslopecostdiv = if down_max_cost > 0 {
+        let down_max_div = if down_max_cost > 0 {
             1_000_000 / down_max_cost
         } else {
             self.downhillcostdiv
@@ -89,34 +77,18 @@ impl WayCostResult {
 
         let up_cost = self.uphillcost as i32;
         self.uphillcostdiv = if up_cost > 0 { 1_000_000 / up_cost } else { 0 };
-
         let up_max_cost = self.uphillmaxslopecost as i32;
-        self.uphillmaxslopecostdiv = if up_max_cost > 0 {
+        let up_max_div = if up_max_cost > 0 {
             1_000_000 / up_max_cost
         } else {
             self.uphillcostdiv
         };
 
-        self.downhillcost_inv = if self.downhillcostdiv > 0 {
-            1.0 / self.downhillcostdiv as f32
-        } else {
-            0.0
-        };
-        self.downhillmaxslopecost_inv = if self.downhillmaxslopecostdiv > 0 {
-            1.0 / self.downhillmaxslopecostdiv as f32
-        } else {
-            0.0
-        };
-        self.uphillcost_inv = if self.uphillcostdiv > 0 {
-            1.0 / self.uphillcostdiv as f32
-        } else {
-            0.0
-        };
-        self.uphillmaxslopecost_inv = if self.uphillmaxslopecostdiv > 0 {
-            1.0 / self.uphillmaxslopecostdiv as f32
-        } else {
-            0.0
-        };
+        let inv = |d: i32| if d > 0 { 1.0 / d as f32 } else { 0.0 };
+        self.downhillcost_inv = inv(self.downhillcostdiv);
+        self.downhillmaxslopecost_inv = inv(down_max_div);
+        self.uphillcost_inv = inv(self.uphillcostdiv);
+        self.uphillmaxslopecost_inv = inv(up_max_div);
     }
 }
 

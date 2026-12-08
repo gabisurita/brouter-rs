@@ -389,6 +389,9 @@ pub struct RoutingGraph {
     pub node_desc_to_id: FastHashMap<Vec<u8>, u32>,
     pub spatial_grid: FastHashMap<(i32, i32), Vec<u64>>,
     pub is_resolved: bool,
+    /// True whenever `flat_edges[i].edge_idx == i` for every flat edge (false only after lazy
+    /// `compact_live_nodes` shifts physical slices while preserving logical `edge_idx`).
+    pub edge_idx_is_flat: bool,
     pub total_edges: usize,
     pub dead_end_parents: FastHashMap<u64, u64>,
     pub cell_provider: CellProviderHandle,
@@ -401,6 +404,22 @@ pub struct RoutingGraph {
 
 pub const GRID_CELL_SIZE: i32 = 10_000;
 pub const MICRO_CACHE_CELL_SIZE: i32 = 12_500;
+
+#[inline(always)]
+fn spread_bits_32(v: u32) -> u64 {
+    let mut x = v as u64;
+    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
+    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF;
+    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333;
+    x = (x | (x << 1)) & 0x5555_5555_5555_5555;
+    x
+}
+
+#[inline(always)]
+fn morton_2d(x: u32, y: u32) -> u64 {
+    spread_bits_32(x) | (spread_bits_32(y) << 1)
+}
 
 impl RoutingGraph {
     pub fn new() -> Self {
@@ -419,6 +438,7 @@ impl RoutingGraph {
             node_desc_to_id: FastHashMap::default(),
             spatial_grid: FastHashMap::default(),
             is_resolved: false,
+            edge_idx_is_flat: true,
             total_edges: 0,
             dead_end_parents: FastHashMap::default(),
             cell_provider: CellProviderHandle(None),
@@ -470,6 +490,7 @@ impl RoutingGraph {
         self.spatial_grid_dirty = false;
         self.total_edges = 0;
         self.is_resolved = false;
+        self.edge_idx_is_flat = true;
     }
 
     /// Clears all graph nodes, edges, interned descriptions, and cached cells while preserving the attached `CellProvider`.
@@ -561,6 +582,7 @@ impl RoutingGraph {
             if write_pos != old_start as usize {
                 self.flat_edges
                     .copy_within(old_start as usize..old_start as usize + c, write_pos);
+                self.edge_idx_is_flat = false;
             }
             if let Some(slot) = self.node_edge_offsets.get_mut(&s_id) {
                 *slot = (new_start, count);
@@ -568,6 +590,9 @@ impl RoutingGraph {
             write_pos += c;
         }
         self.flat_edges.truncate(write_pos);
+        if write_pos != self.total_edges {
+            self.edge_idx_is_flat = false;
+        }
         if self.flat_edges.capacity() > (write_pos * 2).max(16_384) {
             self.flat_edges.shrink_to((write_pos * 3 / 2).max(16_384));
         }
@@ -1213,6 +1238,9 @@ impl RoutingGraph {
         let start = self.flat_edges.len() as u32;
         let count = edges.len() as u16;
         let base_edge_idx = self.total_edges as u32;
+        if start != base_edge_idx {
+            self.edge_idx_is_flat = false;
+        }
         self.total_edges += edges.len();
         let mut has_self_loop = false;
 
@@ -1682,85 +1710,509 @@ impl RoutingGraph {
     /// target, it is in turn peeled into the queue. During routing search, edges leading
     /// into dead-end subtrees are fast-skipped unless the target waypoint lies within that subtree.
     pub fn resolve_edge_target_elevations(&mut self) {
-        let mut dead_end_parents: FastHashMap<u64, u64> =
-            FastHashMap::with_capacity_and_hasher(self.edges.len() / 4, Default::default());
-        let mut queue: Vec<u64> = Vec::new();
-        let mut remaining_targets: FastHashMap<u64, Vec<u64>> =
-            FastHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
+        let num_active = self.edges.len();
+        let total_edge_count: usize = self.edges.values().map(Vec::len).sum();
 
-        for (&s_id, edges) in &self.edges {
-            let mut unique_targets: Vec<u64> = Vec::with_capacity(edges.len());
-            for e in edges {
-                if !unique_targets.contains(&e.target_id) {
-                    unique_targets.push(e.target_id);
-                }
-            }
-            if unique_targets.is_empty() {
-                dead_end_parents.insert(s_id, 0);
-                queue.push(s_id);
-            } else if unique_targets.len() == 1 {
-                let parent = unique_targets[0];
-                dead_end_parents.insert(s_id, parent);
-                queue.push(s_id);
-            } else {
-                remaining_targets.insert(s_id, unique_targets);
-            }
+        // Order nodes spatially (Morton Z-order) so neighboring road segments sit together
+        // in `flat_edges`, `edge_flags`, and `open_slots`.
+        let mut ordered_nodes: Vec<(u64, u64)> = self
+            .edges
+            .keys()
+            .map(|&s_id| {
+                let p = unpack_node_id(s_id);
+                (morton_2d(p.lon as u32, p.lat as u32), s_id)
+            })
+            .collect();
+        #[cfg(feature = "rayon")]
+        ordered_nodes.par_sort_unstable_by_key(|&(k, _)| k);
+        #[cfg(not(feature = "rayon"))]
+        ordered_nodes.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut active_ids: Vec<u64> = Vec::with_capacity(num_active);
+        let mut id_to_rank: FastHashMap<u64, u32> =
+            FastHashMap::with_capacity_and_hasher(num_active, Default::default());
+        let mut dense_offsets: Vec<(u32, u16)> = Vec::with_capacity(num_active);
+        let mut flat_edges: Vec<GraphEdge> = Vec::with_capacity(total_edge_count);
+
+        for (rank, &(_, s_id)) in ordered_nodes.iter().enumerate() {
+            active_ids.push(s_id);
+            id_to_rank.insert(s_id, rank as u32);
+            let edges = self.edges.get_mut(&s_id).unwrap();
+            let start = flat_edges.len() as u32;
+            let count = edges.len() as u16;
+            dense_offsets.push((start, count));
+            flat_edges.append(edges);
         }
 
-        while let Some(leaf) = queue.pop() {
-            if let Some(&parent) = dead_end_parents.get(&leaf) {
-                if parent != 0 {
-                    if let Some(targets) = remaining_targets.get_mut(&parent) {
-                        targets.retain(|&t| t != leaf);
-                        if targets.len() == 1 {
-                            let grand_parent = targets[0];
-                            dead_end_parents.insert(parent, grand_parent);
-                            queue.push(parent);
-                        } else if targets.is_empty() {
-                            dead_end_parents.insert(parent, 0);
-                            queue.push(parent);
+        let edge_target_rank: Vec<u32> = flat_edges
+            .iter()
+            .map(|e| id_to_rank.get(&e.target_id).copied().unwrap_or(u32::MAX))
+            .collect();
+
+        self.finalize_dense_csr(
+            active_ids,
+            dense_offsets,
+            flat_edges,
+            edge_target_rank,
+            false,
+        );
+        self.edges.clear();
+        self.edges.shrink_to_fit();
+    }
+
+    /// Bulk-loads decoded MicroCache cells directly into Morton-ordered CSR `flat_edges` via a
+    /// two-pass fill, avoiding per-node `Vec<GraphEdge>` heap allocations in `self.edges`.
+    fn load_micro_caches_bulk(&mut self, caches: &[DecodedMicroCache]) {
+        let (mut est_primary, mut est_links, mut est_geom) = (0usize, 0usize, 0usize);
+        for c in caches {
+            est_primary += c.nodes.len();
+            for n in &c.nodes {
+                est_links += n.links.len();
+                for l in &n.links {
+                    est_geom += l.geometry.len().min(u16::MAX as usize);
+                }
+            }
+        }
+        let est_total_nodes = est_primary + est_primary / 8;
+        self.nodes.reserve(est_total_nodes);
+        self.geometry_pool.reserve(est_geom);
+
+        let mut node_to_idx: FastHashMap<u64, u32> =
+            FastHashMap::with_capacity_and_hasher(est_total_nodes, Default::default());
+        let mut node_ids: Vec<u64> = Vec::with_capacity(est_total_nodes);
+        let mut raw_deg: Vec<u32> = Vec::with_capacity(est_total_nodes);
+        let mut node_indices: Vec<u32> = Vec::with_capacity(est_primary);
+        let mut link_targets: Vec<u32> = Vec::with_capacity(est_links);
+        let intern_node = |id: u64,
+                           map: &mut FastHashMap<u64, u32>,
+                           ids: &mut Vec<u64>,
+                           deg: &mut Vec<u32>|
+         -> u32 {
+            *map.entry(id).or_insert_with(|| {
+                let idx = ids.len() as u32;
+                ids.push(id);
+                deg.push(0);
+                idx
+            })
+        };
+
+        // Pass 1: insert nodes, intern node descriptions and turn restrictions, and count degrees.
+        for cache in caches {
+            for node in &cache.nodes {
+                let s_id = make_node_id(node.ilon, node.ilat);
+                let s_has_tr = !node.turn_restrictions.is_empty();
+                if s_has_tr {
+                    self.turn_restrictions
+                        .insert(s_id, node.turn_restrictions.clone());
+                }
+                let s_node_desc_id = self.get_or_intern_node_description(
+                    node.node_tags.as_ref().map(|t| t.data.as_slice()),
+                );
+                self.nodes.insert(
+                    s_id,
+                    OsmNode {
+                        ilon: node.ilon,
+                        ilat: node.ilat,
+                        node_desc_id: s_node_desc_id,
+                        selev: node.selev,
+                        has_tr: s_has_tr,
+                    },
+                );
+                if node.links.is_empty() {
+                    continue;
+                }
+                let s_idx = intern_node(s_id, &mut node_to_idx, &mut node_ids, &mut raw_deg);
+                node_indices.push(s_idx);
+                raw_deg[s_idx as usize] += node.links.len() as u32;
+
+                for link in &node.links {
+                    let t_id = make_node_id(link.target_lon, link.target_lat);
+                    self.nodes
+                        .entry(t_id)
+                        .or_insert_with(|| OsmNode::new(link.target_lon, link.target_lat));
+                    let t_idx = intern_node(t_id, &mut node_to_idx, &mut node_ids, &mut raw_deg);
+                    link_targets.push(t_idx);
+                    raw_deg[t_idx as usize] += 1;
+                }
+            }
+        }
+        drop(node_to_idx);
+
+        // Order active nodes by Morton Z-order and compute raw CSR slice offsets.
+        let num_active = node_ids.len();
+        let mut ordered: Vec<(u64, u32)> = (0..num_active)
+            .map(|i| {
+                let p = unpack_node_id(node_ids[i]);
+                (morton_2d(p.lon as u32, p.lat as u32), i as u32)
+            })
+            .collect();
+        #[cfg(feature = "rayon")]
+        ordered.par_sort_unstable_by_key(|&(k, _)| k);
+        #[cfg(not(feature = "rayon"))]
+        ordered.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut morton_rank: Vec<u32> = vec![0; num_active];
+        let mut active_ids: Vec<u64> = Vec::with_capacity(num_active);
+        let mut csr_start: Vec<u32> = Vec::with_capacity(num_active);
+        let mut cursor = 0u32;
+        for (rank, &(_, orig_idx)) in ordered.iter().enumerate() {
+            morton_rank[orig_idx as usize] = rank as u32;
+            active_ids.push(node_ids[orig_idx as usize]);
+            csr_start.push(cursor);
+            cursor += raw_deg[orig_idx as usize];
+        }
+        drop((ordered, node_ids, raw_deg));
+
+        let total_raw = cursor as usize;
+        let mut csr_end = csr_start.clone();
+        let mut flat_edges =
+            vec![GraphEdge::new(0, NO_DESC, false, false, i16::MIN, NO_DESC, 0, 0); total_raw];
+        let mut edge_target_rank = vec![0u32; total_raw];
+
+        // Pass 2: fill CSR slices directly in Morton order with in-place duplicate merging.
+        let (mut node_cursor, mut link_cursor) = (0usize, 0usize);
+        for cache in caches {
+            for node in &cache.nodes {
+                if node.links.is_empty() {
+                    continue;
+                }
+                let s_rank = morton_rank[node_indices[node_cursor] as usize];
+                node_cursor += 1;
+                let s_id = active_ids[s_rank as usize];
+
+                for link in &node.links {
+                    let t_rank = morton_rank[link_targets[link_cursor] as usize];
+                    link_cursor += 1;
+                    let t_id = active_ids[t_rank as usize];
+                    let desc_id = self.get_or_intern_description(
+                        link.way_tags.as_ref().map(|t| t.data.as_slice()),
+                    );
+                    let (geom_start, geom_len) = if link.geometry.is_empty() {
+                        (0, 0)
+                    } else {
+                        let start = self.geometry_pool.len() as u32;
+                        let len = link.geometry.len().min(u16::MAX as usize);
+                        self.geometry_pool.extend_from_slice(&link.geometry[..len]);
+                        (start, len as u16)
+                    };
+
+                    for (src_r, dst_r, dst_id, is_rev) in [
+                        (s_rank, t_rank, t_id, link.is_reverse),
+                        (t_rank, s_rank, s_id, !link.is_reverse),
+                    ] {
+                        let edge = GraphEdge::new(
+                            dst_id,
+                            desc_id,
+                            is_rev,
+                            false,
+                            i16::MIN,
+                            NO_DESC,
+                            geom_start,
+                            geom_len,
+                        );
+                        let start = csr_start[src_r as usize] as usize;
+                        let end = csr_end[src_r as usize] as usize;
+                        if let Some(ex) = flat_edges[start..end]
+                            .iter_mut()
+                            .find(|ex| edges_match(ex, &edge))
+                        {
+                            merge_edge(ex, edge);
+                        } else {
+                            flat_edges[end] = edge;
+                            edge_target_rank[end] = dst_r;
+                            csr_end[src_r as usize] = (end + 1) as u32;
                         }
                     }
                 }
             }
         }
+        drop((node_indices, link_targets, morton_rank));
 
-        let total_edge_count: usize = self.edges.values().map(|v| v.len()).sum();
-        let mut flat_edges = Vec::with_capacity(total_edge_count);
-        let mut node_edge_offsets =
-            FastHashMap::with_capacity_and_hasher(self.edges.len(), Default::default());
-
-        for (&s_id, edges) in self.edges.iter_mut() {
-            let s_pos = unpack_node_id(s_id);
-            let start = flat_edges.len() as u32;
-            let count = edges.len() as u16;
-            node_edge_offsets.insert(s_id, (start, count));
-
-            for (e_i, edge) in edges.iter_mut().enumerate() {
-                edge.edge_idx = start + e_i as u32;
-                let target_id = edge.target_id;
-                if let Some(target_node) = self.nodes.get(&target_id) {
-                    if edge.target_selev == i16::MIN && target_node.selev != i16::MIN {
-                        edge.target_selev = target_node.selev;
-                    }
-                    edge.target_node_desc_id = target_node.node_desc_id;
-                    edge.set_has_target_tr(target_node.has_tr);
-                }
-                if edge.is_geometry_empty() {
-                    edge.geom_or_dist =
-                        spatial::distance(s_pos, edge.target_pos()).round().max(1.0) as u32;
-                }
-                let is_dead = match dead_end_parents.get(&target_id) {
-                    Some(&parent) => parent == s_id,
-                    None => !self.nodes.contains_key(&target_id),
-                };
-                edge.set_target_dead_end(is_dead);
+        // Compact duplicate-merge gaps in one linear pass.
+        let mut dense_offsets: Vec<(u32, u16)> = Vec::with_capacity(num_active);
+        let mut write_pos = 0usize;
+        for rank in 0..num_active {
+            let (s, e) = (csr_start[rank] as usize, csr_end[rank] as usize);
+            let count = e - s;
+            if write_pos != s && count > 0 {
+                flat_edges.copy_within(s..e, write_pos);
+                edge_target_rank.copy_within(s..e, write_pos);
             }
-            flat_edges.append(edges);
+            dense_offsets.push((write_pos as u32, count as u16));
+            write_pos += count;
+        }
+        flat_edges.truncate(write_pos);
+        edge_target_rank.truncate(write_pos);
+        drop((csr_start, csr_end));
+
+        self.finalize_dense_csr(
+            active_ids,
+            dense_offsets,
+            flat_edges,
+            edge_target_rank,
+            true,
+        );
+    }
+
+    /// Runs dense XOR-neighbor dead-end peeling, parallel edge attribute & counterlink resolution,
+    /// and spatial-grid indexing on compacted CSR arrays.
+    fn finalize_dense_csr(
+        &mut self,
+        active_ids: Vec<u64>,
+        dense_offsets: Vec<(u32, u16)>,
+        mut flat_edges: Vec<GraphEdge>,
+        edge_target_rank: Vec<u32>,
+        is_symmetric: bool,
+    ) {
+        const NOT_DEAD: u32 = u32::MAX;
+        const DEAD_ISOLATED: u32 = u32::MAX - 1;
+
+        let num_active = active_ids.len();
+        let total_edges = flat_edges.len();
+
+        let mut unique_deg: Vec<u16> = vec![0; num_active];
+        let mut xor_nbr: Vec<u32> = vec![0; num_active];
+        let mut dead_parent: Vec<u32> = vec![NOT_DEAD; num_active];
+        let mut started_ge2: Vec<u8> = vec![0; num_active];
+        let mut queue: Vec<u32> = Vec::with_capacity(num_active / 4);
+        let mut dead_end_parents: FastHashMap<u64, u64> =
+            FastHashMap::with_capacity_and_hasher(num_active / 4, Default::default());
+
+        // 1. Dense leaf peeling with zero per-node heap allocations for degree <= 16.
+        let mut overflow: Vec<u64> = Vec::new();
+        for rank in 0..num_active {
+            let (s, c) = (
+                dense_offsets[rank].0 as usize,
+                dense_offsets[rank].1 as usize,
+            );
+            let mut stack_ids = [0u64; 16];
+            let mut uniq_len = 0usize;
+            let mut xor_r = 0u32;
+            let (mut first_id, mut first_rank) = (0u64, NOT_DEAD);
+            overflow.clear();
+            for i in s..s + c {
+                let tid = flat_edges[i].target_id;
+                let is_dup = if c <= 16 {
+                    stack_ids[..uniq_len].contains(&tid)
+                } else {
+                    overflow.contains(&tid)
+                };
+                if !is_dup {
+                    let r = edge_target_rank[i];
+                    if uniq_len == 0 {
+                        first_id = tid;
+                        first_rank = r;
+                    }
+                    if c <= 16 {
+                        stack_ids[uniq_len] = tid;
+                    } else {
+                        overflow.push(tid);
+                    }
+                    uniq_len += 1;
+                    xor_r ^= r;
+                }
+            }
+            match uniq_len {
+                0 => {
+                    dead_parent[rank] = DEAD_ISOLATED;
+                    queue.push(rank as u32);
+                }
+                1 if first_rank < DEAD_ISOLATED => {
+                    dead_parent[rank] = first_rank;
+                    queue.push(rank as u32);
+                }
+                1 => {
+                    dead_end_parents.insert(active_ids[rank], first_id);
+                }
+                _ => {
+                    unique_deg[rank] = uniq_len as u16;
+                    xor_nbr[rank] = xor_r;
+                    started_ge2[rank] = 1;
+                }
+            }
         }
 
+        while let Some(leaf) = queue.pop() {
+            let p = dead_parent[leaf as usize];
+            if p >= DEAD_ISOLATED {
+                continue;
+            }
+            let pu = p as usize;
+            if started_ge2[pu] == 0 || unique_deg[pu] == 0 {
+                continue;
+            }
+            if !is_symmetric {
+                let (ps, pc) = dense_offsets[pu];
+                if !edge_target_rank[ps as usize..ps as usize + pc as usize].contains(&leaf) {
+                    continue;
+                }
+            }
+            unique_deg[pu] -= 1;
+            xor_nbr[pu] ^= leaf;
+            if unique_deg[pu] == 1 {
+                let gp = xor_nbr[pu];
+                if gp < DEAD_ISOLATED {
+                    dead_parent[pu] = gp;
+                    queue.push(p);
+                } else {
+                    let (ps, pc) = dense_offsets[pu];
+                    if let Some(i) = (ps as usize..ps as usize + pc as usize)
+                        .find(|&i| edge_target_rank[i] == NOT_DEAD)
+                    {
+                        dead_end_parents.insert(active_ids[pu], flat_edges[i].target_id);
+                    }
+                }
+            } else if unique_deg[pu] == 0 {
+                dead_parent[pu] = DEAD_ISOLATED;
+                queue.push(p);
+            }
+        }
+
+        for (rank, &dp) in dead_parent.iter().enumerate() {
+            if dp == DEAD_ISOLATED {
+                dead_end_parents.insert(active_ids[rank], 0);
+            } else if dp != NOT_DEAD {
+                dead_end_parents.insert(active_ids[rank], active_ids[dp as usize]);
+            }
+        }
+
+        // 2. Extract dense target node metadata once so edge finalization needs zero hash lookups.
+        let node_meta: Vec<(i16, u32, bool, bool)> = active_ids
+            .iter()
+            .map(|id| {
+                self.nodes
+                    .get(id)
+                    .map(|n| (n.selev, n.node_desc_id, n.has_tr, true))
+                    .unwrap_or((i16::MIN, NO_DESC, false, false))
+            })
+            .collect();
+
+        // 3. Resolve bidirectional counterlink indices across dense CSR slices.
+        let chunk_nodes = (num_active / 64).max(1024);
+        let chunks: Vec<(usize, usize)> = (0..num_active)
+            .step_by(chunk_nodes)
+            .map(|r0| (r0, (r0 + chunk_nodes).min(num_active)))
+            .collect();
+        let resolve_rev_chunk = |(r0, r1): (usize, usize)| -> Vec<u32> {
+            let e0 = dense_offsets[r0].0 as usize;
+            let e1 = if r1 < num_active {
+                dense_offsets[r1].0 as usize
+            } else {
+                total_edges
+            };
+            let mut local = Vec::with_capacity(e1 - e0);
+            for s_rank in r0..r1 {
+                let source_id = active_ids[s_rank];
+                let (s_start, s_count) = dense_offsets[s_rank];
+                for i in (s_start as usize)..(s_start as usize + s_count as usize) {
+                    let t_rank = edge_target_rank[i];
+                    let mut matched_rev = u32::MAX;
+                    if t_rank < DEAD_ISOLATED {
+                        let desc_id = flat_edges[i].desc_id();
+                        let is_rev = flat_edges[i].is_reverse();
+                        let (t_start, t_count) = dense_offsets[t_rank as usize];
+                        let t_end = t_start as usize + t_count as usize;
+                        for (rev_idx, rev_edge) in flat_edges
+                            .iter()
+                            .enumerate()
+                            .take(t_end)
+                            .skip(t_start as usize)
+                        {
+                            if rev_edge.target_id == source_id {
+                                if rev_edge.desc_id() == desc_id && rev_edge.is_reverse() != is_rev
+                                {
+                                    matched_rev = rev_idx as u32;
+                                    break;
+                                } else if matched_rev == u32::MAX {
+                                    matched_rev = rev_idx as u32;
+                                }
+                            }
+                        }
+                    }
+                    local.push(matched_rev);
+                }
+            }
+            local
+        };
+
+        #[cfg(feature = "rayon")]
+        let rev_parts: Vec<Vec<u32>> = chunks.par_iter().copied().map(resolve_rev_chunk).collect();
+        #[cfg(not(feature = "rayon"))]
+        let rev_parts: Vec<Vec<u32>> = chunks.iter().copied().map(resolve_rev_chunk).collect();
+
+        // 4. Populate edge indices, target metadata, straight distances, dead-end flags, and counterlinks.
+        let nodes_ref = &self.nodes;
+        let mut tasks = Vec::with_capacity(chunks.len());
+        let mut rest = flat_edges.as_mut_slice();
+        for ((r0, r1), rev_chunk) in chunks.into_iter().zip(rev_parts) {
+            let e0 = dense_offsets[r0].0 as usize;
+            let (head, tail) = rest.split_at_mut(rev_chunk.len());
+            tasks.push((r0, r1, e0, head, rev_chunk));
+            rest = tail;
+        }
+        let apply_chunk =
+            |(r0, r1, base_edge, slice, rev_chunk): (_, _, _, &mut [GraphEdge], Vec<u32>)| {
+                for s_rank in r0..r1 {
+                    let s_pos = unpack_node_id(active_ids[s_rank]);
+                    let (start, count) = dense_offsets[s_rank];
+                    let local_start = start as usize - base_edge;
+                    for (offset, edge) in slice[local_start..local_start + count as usize]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let global_i = start as usize + offset;
+                        edge.edge_idx = global_i as u32;
+                        edge.rev_edge_idx = rev_chunk[local_start + offset];
+                        let t_rank = edge_target_rank[global_i];
+                        if t_rank < DEAD_ISOLATED {
+                            let (t_selev, t_ndesc, t_tr, t_in_nodes) = node_meta[t_rank as usize];
+                            if edge.target_selev == i16::MIN && t_selev != i16::MIN {
+                                edge.target_selev = t_selev;
+                            }
+                            edge.target_node_desc_id = t_ndesc;
+                            edge.set_has_target_tr(t_tr);
+                            let (ts, tc) = dense_offsets[t_rank as usize];
+                            edge.target_edges_start = ts;
+                            edge.target_edges_count = tc;
+                            let dp = dead_parent[t_rank as usize];
+                            edge.set_target_dead_end(if dp != NOT_DEAD {
+                                dp == s_rank as u32
+                            } else {
+                                !t_in_nodes
+                            });
+                        } else {
+                            if let Some(target_node) = nodes_ref.get(&edge.target_id) {
+                                if edge.target_selev == i16::MIN && target_node.selev != i16::MIN {
+                                    edge.target_selev = target_node.selev;
+                                }
+                                edge.target_node_desc_id = target_node.node_desc_id;
+                                edge.set_has_target_tr(target_node.has_tr);
+                                edge.set_target_dead_end(false);
+                            } else {
+                                edge.set_target_dead_end(true);
+                            }
+                            edge.target_edges_start = 0;
+                            edge.target_edges_count = 0;
+                        }
+                        if edge.is_geometry_empty() {
+                            edge.geom_or_dist =
+                                spatial::distance(s_pos, edge.target_pos()).round().max(1.0) as u32;
+                        }
+                    }
+                }
+            };
+        #[cfg(feature = "rayon")]
+        tasks.into_par_iter().for_each(apply_chunk);
+        #[cfg(not(feature = "rayon"))]
+        tasks.into_iter().for_each(apply_chunk);
+
+        // 5. Build `node_edge_offsets` and `spatial_grid`.
+        let mut node_edge_offsets =
+            FastHashMap::with_capacity_and_hasher(num_active, Default::default());
         self.spatial_grid.clear();
-        for &s_id in node_edge_offsets.keys() {
+        for rank in 0..num_active {
+            let s_id = active_ids[rank];
+            node_edge_offsets.insert(s_id, dense_offsets[rank]);
             let pos = unpack_node_id(s_id);
             let cell = (
                 pos.lon.div_euclid(GRID_CELL_SIZE),
@@ -1768,77 +2220,35 @@ impl RoutingGraph {
             );
             self.spatial_grid.entry(cell).or_default().push(s_id);
         }
+
         self.spatial_grid_dirty = false;
-        self.total_edges = flat_edges.len();
-
-        // Resolve bidirectional counterlink indices and target edge slice offsets
-        for (&source_id, &(s_start, s_count)) in &node_edge_offsets {
-            let s_end = s_start as usize + s_count as usize;
-            for i in (s_start as usize)..s_end {
-                let target_id = flat_edges[i].target_id;
-                let desc_id = flat_edges[i].desc_id();
-                let is_rev = flat_edges[i].is_reverse();
-                if let Some(&(t_start, t_count)) = node_edge_offsets.get(&target_id) {
-                    flat_edges[i].target_edges_start = t_start;
-                    flat_edges[i].target_edges_count = t_count;
-                    let t_end = t_start as usize + t_count as usize;
-                    let mut matched_rev = u32::MAX;
-                    for (rev_idx, rev_edge) in flat_edges
-                        .iter()
-                        .enumerate()
-                        .take(t_end)
-                        .skip(t_start as usize)
-                    {
-                        if rev_edge.target_id == source_id {
-                            if rev_edge.desc_id() == desc_id && rev_edge.is_reverse() != is_rev {
-                                matched_rev = rev_idx as u32;
-                                break;
-                            } else if matched_rev == u32::MAX {
-                                matched_rev = rev_idx as u32;
-                            }
-                        }
-                    }
-                    flat_edges[i].rev_edge_idx = matched_rev;
-                } else {
-                    flat_edges[i].target_edges_start = 0;
-                    flat_edges[i].target_edges_count = 0;
-                }
-            }
-        }
-
+        self.total_edges = total_edges;
         self.flat_edges = flat_edges;
         self.node_edge_offsets = node_edge_offsets;
         self.dead_end_parents = dead_end_parents;
-        self.edges.clear();
-        self.edges.shrink_to_fit();
         self.is_resolved = true;
+        self.edge_idx_is_flat = true;
     }
 
-    /// Loads all microcaches in a [`BoundingBox`] of 1°x1° squares into the graph.
+    /// Loads only the MicroCache sub-cells overlapping `bbox` into the graph.
     pub fn load_bounding_box(
         &mut self,
         tile_mgr: &mut crate::rd5::tile_manager::TileManager,
         bbox: BoundingBox,
     ) -> std::io::Result<usize> {
-        let min_lon_deg = (bbox.min_lon + 180.0).floor() as i32;
-        let max_lon_deg = (bbox.max_lon + 180.0).floor() as i32;
-        let min_lat_deg = (bbox.min_lat + 90.0).floor() as i32;
-        let max_lat_deg = (bbox.max_lat + 90.0).floor() as i32;
-
-        let mut loaded = 0;
-        for lon_deg in min_lon_deg..=max_lon_deg {
-            for lat_deg in min_lat_deg..=max_lat_deg {
-                let elev_type = tile_mgr.get_elevation_type(lon_deg, lat_deg);
-                self.elevation_types.insert((lon_deg, lat_deg), elev_type);
-                if let Ok(caches) = tile_mgr.decode_square_cached(lon_deg, lat_deg) {
-                    for cache in caches.iter() {
-                        self.add_micro_cache_ref(cache);
-                        loaded += 1;
-                    }
-                }
-            }
+        let decoded = tile_mgr.decode_bounding_box(bbox, None)?;
+        for (sq, elev_type) in decoded.elevation_types {
+            self.elevation_types.insert(sq, elev_type);
         }
-        self.resolve_edge_target_elevations();
+        let loaded = decoded.cells.len();
+        if self.nodes.is_empty() && self.edges.is_empty() && self.flat_edges.is_empty() {
+            self.load_micro_caches_bulk(&decoded.cells);
+        } else {
+            for cache in &decoded.cells {
+                self.add_micro_cache_ref(cache);
+            }
+            self.resolve_edge_target_elevations();
+        }
         Ok(loaded)
     }
 

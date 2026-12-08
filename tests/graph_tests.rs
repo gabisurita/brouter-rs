@@ -684,3 +684,40 @@ fn test_edge_count_mixed_and_is_connected_above_12() {
     assert!(graph.is_connected_passable_edge(n0, n1, 15, &mut evaluator, &lookups, &mut way_buf));
     assert!(!graph.is_connected_passable_edge(n0, n1, 20, &mut evaluator, &lookups, &mut way_buf));
 }
+
+#[test]
+fn test_load_bounding_box_subcell_filter_and_bulk_csr_equivalence() {
+    let segment_path = repo_path("data/segments4/W5_N50.rd5");
+    if !segment_path.exists() {
+        return;
+    }
+
+    let bbox = brouter_rs::types::BoundingBox::new(-0.18, 51.45, -0.04, 51.55);
+    let mut tm_bulk = TileManager::new(repo_path("data/segments4"));
+    let mut g_bulk = RoutingGraph::new();
+    let loaded_cells = g_bulk
+        .load_bounding_box(&mut tm_bulk, bbox)
+        .expect("load_bounding_box should succeed");
+
+    // Tight London bbox should load only a small fraction of a 1°×1° square (6,400 sub-cells).
+    assert!(loaded_cells > 0 && loaded_cells < 200);
+
+    // Compare bulk CSR graph against incremental add_micro_cache_ref + resolve_edge_target_elevations
+    // on the exact same decoded cells.
+    let mut tm_ref = TileManager::new(repo_path("data/segments4"));
+    let decoded = tm_ref
+        .decode_bounding_box(bbox, None)
+        .expect("decode_bounding_box should succeed");
+    let mut g_ref = RoutingGraph::new();
+    for mc in &decoded.cells {
+        g_ref.add_micro_cache_ref(mc);
+    }
+    g_ref.resolve_edge_target_elevations();
+
+    assert_eq!(g_bulk.node_count(), g_ref.node_count());
+    assert_eq!(g_bulk.edge_count(), g_ref.edge_count());
+    assert_eq!(g_bulk.dead_end_parents.len(), g_ref.dead_end_parents.len());
+    for (&node_id, &parent) in &g_ref.dead_end_parents {
+        assert_eq!(g_bulk.dead_end_parents.get(&node_id), Some(&parent));
+    }
+}
